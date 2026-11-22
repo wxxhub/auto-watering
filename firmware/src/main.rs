@@ -1,0 +1,381 @@
+//! 自动浇花固件 v0.2（esp-idf-svc / std 版）
+//!
+//! 接线（与 v0.1 一致）：
+//!   - 土壤湿度传感器 AOUT → GPIO34（ADC1_CH6，11dB 衰减，12 位）
+//!   - 水位开关（浮子开关） → GPIO25（内部上拉；高=正常，低=缺水）
+//!   - 泵/继电器控制       → GPIO26（高=开泵，上电默认关）
+//!   - OLED SSD1306        → SDA=GPIO21 / SCL=GPIO22（可选）
+//!
+//! 联网功能（WiFi 凭据经编译环境变量注入，未设置则纯串口模式）：
+//!   WIFI_SSID / WIFI_PASS   WiFi 名称与密码（2.4G）
+//!   WEATHER_LAT / WEATHER_LON  天气查询坐标（默认北京）
+//!
+//! 设备网页：浏览器访问设备 IP——状态页 /、JSON API /api/status、
+//! OTA 触发 /update?url=http://.../watering-firmware.bin
+
+mod display;
+mod ota_update;
+mod web;
+mod weather;
+mod wifi;
+
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use esp_idf_svc::hal::adc::attenuation::adc_atten_t_ADC_ATTEN_DB_11;
+use esp_idf_svc::hal::adc::oneshot::config::{AdcChannelConfig, Calibration};
+use esp_idf_svc::hal::adc::oneshot::{AdcChannelDriver, AdcDriver};
+use esp_idf_svc::hal::adc::{Resolution, ADC1};
+use esp_idf_svc::hal::gpio::{Gpio25, Gpio26, Input, InputOutput, PinDriver, Pull};
+use esp_idf_svc::hal::i2c::{I2cConfig, I2cDriver};
+use esp_idf_svc::hal::peripherals::Peripherals;
+use esp_idf_svc::hal::prelude::*;
+
+use watering_core::{
+    Clock, Controller, NonVolatileStorage, PersistedState, Pump, SoilMoistureSensor, WaterLevel,
+    WaterLevelSensor, WateringConfig,
+};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+const WIFI_SSID: Option<&str> = option_env!("WIFI_SSID");
+const WIFI_PASS: Option<&str> = option_env!("WIFI_PASS");
+
+/// 土壤湿度读数标定（12 位 ADC 原始值），等传感器接好后实测再调。
+const MOISTURE_RAW_DRY: u16 = 3500;
+const MOISTURE_RAW_WET: u16 = 1500;
+
+// ---------------------------------------------------------------------------
+// 共享状态快照（主循环写，网页/天气线程读）
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub moisture: f32,
+    pub level: String,
+    pub state: String,
+    pub pump_on: bool,
+    pub daily_count: u32,
+    pub daily_limit: u32,
+    pub uptime_s: u64,
+    pub ip: String,
+    pub wifi_ok: bool,
+    pub version: &'static str,
+    pub city: String,
+    pub weather_desc: String,
+    pub temp_c: Option<f32>,
+    pub rain_mm: Option<f32>,
+}
+
+// ---------------------------------------------------------------------------
+// 时钟：基于 std Instant
+// ---------------------------------------------------------------------------
+
+struct StdClock {
+    boot: Instant,
+}
+
+impl StdClock {
+    fn new() -> Self {
+        Self { boot: Instant::now() }
+    }
+}
+
+impl Clock for StdClock {
+    fn now(&self) -> Duration {
+        self.boot.elapsed()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 真机 HAL：ADC / GPIO（实现 watering-core 的传感器/泵 trait）
+// ---------------------------------------------------------------------------
+
+struct IdfSoil {
+    channel: AdcChannelDriver<'static, esp_idf_svc::hal::gpio::Gpio34, Arc<AdcDriver<'static, ADC1>>>,
+}
+
+impl SoilMoistureSensor for IdfSoil {
+    fn read_moisture(&mut self) -> f32 {
+        let raw = self.channel.read_raw().unwrap_or(MOISTURE_RAW_DRY);
+        let raw = raw.clamp(MOISTURE_RAW_WET, MOISTURE_RAW_DRY);
+        let ratio =
+            (MOISTURE_RAW_DRY - raw) as f32 / (MOISTURE_RAW_DRY - MOISTURE_RAW_WET) as f32;
+        ratio.clamp(0.0, 1.0)
+    }
+}
+
+struct IdfWater {
+    pin: PinDriver<'static, Gpio25, Input>,
+}
+
+impl WaterLevelSensor for IdfWater {
+    fn read_level(&mut self) -> WaterLevel {
+        // 高电平 = 水位正常；低电平 = 缺水
+        if self.pin.is_high() { WaterLevel::Normal } else { WaterLevel::Low }
+    }
+}
+
+struct IdfPump {
+    pin: PinDriver<'static, Gpio26, InputOutput>,
+}
+
+impl Pump for IdfPump {
+    fn set_on(&mut self, on: bool) {
+        if on {
+            self.pin.set_high().ok();
+        } else {
+            self.pin.set_low().ok();
+        }
+    }
+    fn is_on(&self) -> bool {
+        self.pin.is_set_high()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 存储：RAM 版（重启丢失每日计数，后续可换 NVS）
+// ---------------------------------------------------------------------------
+
+struct RamStorage {
+    state: PersistedState,
+}
+
+impl RamStorage {
+    fn new() -> Self {
+        Self { state: PersistedState::default() }
+    }
+}
+
+impl NonVolatileStorage for RamStorage {
+    fn load(&self) -> PersistedState {
+        self.state
+    }
+    fn save(&mut self, state: &PersistedState) {
+        self.state = *state;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 入口
+// ---------------------------------------------------------------------------
+
+fn main() -> Result<()> {
+    esp_idf_svc::sys::link_patches();
+    println!("[boot] watering firmware v{VERSION} (esp-idf-svc)");
+
+    // OTA 回滚保护：若当前运行在 OTA 槽，标记有效（新固件能跑到这里就算启动成功）
+    let mut ota = esp_idf_svc::ota::EspOta::new()?;
+    let slot = ota.get_running_slot()?;
+    println!("[ota] running from slot '{}'", slot.label);
+    if slot.label.starts_with("ota_") {
+        ota.mark_running_slot_valid()?;
+        println!("[ota] slot marked valid (rollback disabled)");
+    }
+
+    let peripherals = Peripherals::take()?;
+
+    // —— 传感器 / 泵 ——
+    let adc = Arc::new(AdcDriver::new(peripherals.adc1)?);
+    let chan_cfg = AdcChannelConfig {
+        attenuation: adc_atten_t_ADC_ATTEN_DB_11, // 量程约 0~3.1V
+        resolution: Resolution::Resolution12Bit,
+        calibration: Calibration::None,
+    };
+    let soil = IdfSoil {
+        channel: AdcChannelDriver::new(adc, peripherals.pins.gpio34, &chan_cfg)?,
+    };
+    let water = IdfWater {
+        pin: {
+            let mut p = PinDriver::input(peripherals.pins.gpio25)?;
+            p.set_pull(Pull::Up)?;
+            p
+        },
+    };
+    let pump = IdfPump {
+        pin: PinDriver::input_output(peripherals.pins.gpio26)?,
+    };
+
+    // —— OLED（可选）——
+    let i2c = I2cDriver::new(
+        peripherals.i2c0,
+        peripherals.pins.gpio21,
+        peripherals.pins.gpio22,
+        &I2cConfig::new().baudrate(400.kHz().into()),
+    )?;
+    let mut oled = display::init(i2c);
+    println!(
+        "[boot] OLED {}",
+        if oled.is_some() { "ready" } else { "not found (serial only)" }
+    );
+
+    // —— WiFi（凭据未配置则跳过全部联网功能）——
+    let state = Arc::new(Mutex::new(Snapshot {
+        version: VERSION,
+        ..Default::default()
+    }));
+    let mut wifi_ok = false;
+    if let (Some(ssid), Some(pass)) = (WIFI_SSID, WIFI_PASS) {
+        match wifi::connect(peripherals.modem, ssid, pass) {
+            Ok(w) => {
+                let info = w.wifi().sta_netif().get_ip_info()?;
+                let ip = format!("{}", info.ip);
+                println!("[wifi] connected to '{ssid}', ip {ip}");
+                {
+                    let mut s = state.lock().unwrap();
+                    s.ip = ip;
+                    s.wifi_ok = true;
+                }
+                wifi_ok = true;
+                keep_alive(w);
+                // 关闭 WiFi 省电模式：保证网页/OTA 响应及时
+                unsafe {
+                    esp_idf_svc::sys::esp_wifi_set_ps(
+                        esp_idf_svc::sys::wifi_ps_type_t_WIFI_PS_NONE,
+                    );
+                }
+
+                // NTP 对时（国内源，轮询同步状态，最多等 15 秒）
+                match esp_idf_svc::sntp::EspSntp::new(&esp_idf_svc::sntp::SntpConf {
+                    servers: ["ntp.aliyun.com", "ntp.tencent.com", "cn.pool.ntp.org"],
+                    ..Default::default()
+                }) {
+                    Ok(sntp) => {
+                        let deadline = Instant::now() + Duration::from_secs(15);
+                        loop {
+                            if sntp.get_sync_status()
+                                == esp_idf_svc::sntp::SyncStatus::Completed
+                            {
+                                println!("[time] synced: {:?}", std::time::SystemTime::now());
+                                break;
+                            }
+                            if Instant::now() > deadline {
+                                println!("[time] sync timeout (15s)");
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(500));
+                        }
+                        keep_alive(sntp); // 保持存活，后台持续对时
+                    }
+                    Err(e) => println!("[time] sntp init failed: {e}"),
+                }
+
+                // 天气后台线程：IP 自动定位（城市级，搬家自动跟随）→ 每 30 分钟刷新
+                let st = state.clone();
+                let _ = thread::Builder::new()
+                    .stack_size(32 * 1024)
+                    .spawn(move || {
+                    let mut loc: Option<weather::Location> = None;
+                    loop {
+                        if loc.is_none() {
+                            match weather::locate() {
+                                Ok(l) => {
+                                    println!("[geo] {} ({:.3},{:.3})", l.city, l.lat, l.lon);
+                                    st.lock().unwrap().city = l.city.clone();
+                                    loc = Some(l);
+                                }
+                                Err(e) => println!("[geo] locate failed: {e:#}"),
+                            }
+                        }
+                        if let Some(l) = loc.as_ref() {
+                            match weather::fetch(l.lat, l.lon) {
+                                Ok(w) => {
+                                    println!(
+                                        "[weather] {} {:.0}°C 降水 {:.1}mm (code {})",
+                                        w.desc, w.temp_c, w.rain_mm, w.code
+                                    );
+                                    let mut s = st.lock().unwrap();
+                                    s.weather_desc = w.desc;
+                                    s.temp_c = Some(w.temp_c);
+                                    s.rain_mm = Some(w.rain_mm);
+                                }
+                                Err(e) => println!("[weather] failed: {e:#}"),
+                            }
+                        }
+                        thread::sleep(Duration::from_secs(30 * 60));
+                    }
+                });
+            }
+            Err(e) => println!("[wifi] connect failed: {e:#} (serial-only mode)"),
+        }
+    } else {
+        println!("[wifi] no credentials (set WIFI_SSID/WIFI_PASS at build), serial-only mode");
+    }
+
+    // —— 设备网页 ——
+    if wifi_ok {
+        let ota_busy = Arc::new(Mutex::new(false));
+        let _server = web::start(state.clone(), ota_busy).context("start web server")?;
+        println!("[web] status page on http://{}/", state.lock().unwrap().ip);
+    }
+
+    // —— 控制器（核心浇花逻辑，与平台无关）——
+    let clock = StdClock::new();
+    let storage = RamStorage::new();
+    let config = WateringConfig {
+        moisture_threshold: 0.30,
+        min_watering_interval: Duration::from_secs(60 * 60),
+        max_single_water_time: Duration::from_secs(30),
+        daily_watering_limit: 5,
+        day_duration: Duration::from_secs(24 * 60 * 60),
+        low_water_protection: true,
+    };
+    let daily_limit = config.daily_watering_limit;
+
+    let mut controller = Controller::new(clock, soil, water, pump, storage, config);
+    println!("[boot] controller ready, entering loop");
+
+    let mut last_status = u64::MAX;
+    loop {
+        let t = controller.clock().now().as_secs();
+        match controller.update() {
+            watering_core::Action::PumpOn => {
+                println!("[{t:>4}s] PUMP ON  moisture={:.2}", controller.last_moisture())
+            }
+            watering_core::Action::PumpOff => println!(
+                "[{t:>4}s] PUMP OFF moisture={:.2} count={}",
+                controller.last_moisture(),
+                controller.daily_count()
+            ),
+            watering_core::Action::None => {}
+        }
+        // 每 2s 打一行状态 + 更新共享快照 + 刷 OLED
+        if t / 2 != last_status / 2 {
+            println!(
+                "[{t:>4}s] state={:?} moisture={:.2} level={:?} count={}",
+                controller.state(),
+                controller.last_moisture(),
+                controller.last_level(),
+                controller.daily_count()
+            );
+            {
+                let mut s = state.lock().unwrap();
+                s.moisture = controller.last_moisture();
+                s.level = format!("{:?}", controller.last_level());
+                s.state = format!("{:?}", controller.state());
+                s.pump_on = controller.pump_is_on();
+                s.daily_count = controller.daily_count();
+                s.daily_limit = daily_limit;
+                s.uptime_s = t;
+            }
+            if let Some(d) = oled.as_mut() {
+                display::draw(
+                    d,
+                    controller.last_moisture(),
+                    controller.last_level(),
+                    controller.state() == watering_core::WateringState::Watering,
+                    controller.daily_count(),
+                    daily_limit,
+                );
+            }
+            last_status = t;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// WiFi 句柄保持存活（drop 即断网），泄漏一点点内存换常连接。
+fn keep_alive<T>(v: T) {
+    std::mem::forget(v);
+}

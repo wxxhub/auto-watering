@@ -1,0 +1,16 @@
+[package]
+name = "watering-firmware"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+watering-core = { path = "../core" }
+anyhow = "1"
+esp-idf-svc = { version = "0.51", features = ["experimental"] }
+embedded-svc = "0.28"
+ssd1306 = "0.10"
+embedded-graphics = "0.8"
+serde_json = "1"
+
+[build-dependencies]
+embuild = "0.33"
