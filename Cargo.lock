@@ -1598,7 +1598,7 @@ version = "0.1.0"
 
 [[package]]
 name = "watering-firmware"
-version = "0.2.0"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "embedded-graphics",

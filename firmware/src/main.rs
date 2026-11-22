@@ -161,6 +161,59 @@ impl NonVolatileStorage for RamStorage {
 // 入口
 // ---------------------------------------------------------------------------
 
+/// 串口控制台：`ota <url>` 触发升级 / `status` 查看快照 / `reboot` 重启。
+/// 为无法路由到设备 LAN IP 的环境提供本地控制通道。
+fn console_task(state: Arc<Mutex<Snapshot>>) {
+    use std::io::Read;
+    println!("[console] commands: ota <url> | status | reboot");
+    let mut stdin = std::io::stdin();
+    let mut line: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stdin.read(&mut byte) {
+            Ok(1) => {
+                if byte[0] == b'\r' {
+                    continue; // CR 忽略，等 LF
+                }
+                if byte[0] == b'\n' {
+                    let cmd = String::from_utf8_lossy(&line).trim().to_string();
+                    line.clear();
+                    if cmd.is_empty() {
+                        continue;
+                    }
+                    println!("[console] cmd: {cmd}");
+                    if let Some(url) = cmd.strip_prefix("ota ") {
+                        match ota_update::update_from_url(url) {
+                            Ok(()) => {
+                                println!("[console] OTA ok, rebooting into new image");
+                                unsafe { esp_idf_svc::sys::esp_restart() };
+                            }
+                            Err(e) => println!("[console] OTA failed: {e:#}"),
+                        }
+                    } else if cmd == "status" {
+                        let s = state.lock().unwrap();
+                        println!(
+                            "[console] v{VERSION} wifi={} ip={} city={} weather={} moisture={:.2} state={} count={}/{} uptime={}s",
+                            s.wifi_ok, s.ip, s.city, s.weather_desc, s.moisture,
+                            s.state, s.daily_count, s.daily_limit, s.uptime_s
+                        );
+                    } else if cmd == "reboot" {
+                        unsafe { esp_idf_svc::sys::esp_restart() };
+                    } else {
+                        println!("[console] unknown command (try: ota <url> | status | reboot)");
+                    }
+                } else {
+                    line.push(byte[0]);
+                    if line.len() > 256 {
+                        line.clear(); // 超长行丢弃
+                    }
+                }
+            }
+            _ => thread::sleep(Duration::from_millis(100)), // EOF/错误：稍后再试
+        }
+    }
+}
+
 fn main() -> Result<()> {
     esp_idf_svc::sys::link_patches();
     println!("[boot] watering firmware v{VERSION} (esp-idf-svc)");
@@ -173,6 +226,8 @@ fn main() -> Result<()> {
         ota.mark_running_slot_valid()?;
         println!("[ota] slot marked valid (rollback disabled)");
     }
+    // EspOta 是进程级单例，必须释放，否则后续 console/web 触发 OTA 时无法再创建
+    drop(ota);
 
     let peripherals = Peripherals::take()?;
 
@@ -308,6 +363,14 @@ fn main() -> Result<()> {
         let ota_busy = Arc::new(Mutex::new(false));
         let _server = web::start(state.clone(), ota_busy).context("start web server")?;
         println!("[web] status page on http://{}/", state.lock().unwrap().ip);
+    }
+
+    // —— 串口控制台（本地运维通道，不依赖局域网路由）——
+    {
+        let st = state.clone();
+        let _ = thread::Builder::new()
+            .stack_size(16 * 1024)
+            .spawn(move || console_task(st));
     }
 
     // —— 控制器（核心浇花逻辑，与平台无关）——
