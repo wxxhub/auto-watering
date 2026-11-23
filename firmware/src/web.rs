@@ -8,9 +8,13 @@ use embedded_svc::http::Method;
 use embedded_svc::io::Write;
 use esp_idf_svc::http::server::{Configuration as HttpdConfig, EspHttpServer};
 
-use crate::Snapshot;
+use crate::{PumpMode, Snapshot};
 
-pub fn start(state: Arc<Mutex<Snapshot>>, ota_busy: Arc<Mutex<bool>>) -> Result<EspHttpServer<'static>> {
+pub fn start(
+    state: Arc<Mutex<Snapshot>>,
+    ota_busy: Arc<Mutex<bool>>,
+    pump_mode: Arc<Mutex<PumpMode>>,
+) -> Result<EspHttpServer<'static>> {
     // 端口 8080：本局域网存在 80 端口劫持（疑似路由器透明代理），80 不可达
     let mut server = EspHttpServer::new(&HttpdConfig {
         http_port: 8080,
@@ -34,6 +38,35 @@ pub fn start(state: Arc<Mutex<Snapshot>>, ota_busy: Arc<Mutex<bool>>) -> Result<
         req.into_response(200, Some("application/json"), &[("Cache-Control", "no-store")])?
             .write_all(json.as_bytes())
             .map(|_| ())
+    })?;
+
+    // 水泵手动控制：/pump?cmd=on|off|auto
+    let st = state.clone();
+    let pm = pump_mode.clone();
+    server.fn_handler("/pump", Method::Get, move |req| {
+        let uri = req.uri().to_string();
+        let cmd = uri.split("cmd=").nth(1).unwrap_or("").split('&').next().unwrap_or("");
+        let new_mode = match cmd {
+            "on" => PumpMode::ManualOn,
+            "off" => PumpMode::ManualOff,
+            "auto" => PumpMode::Auto,
+            _ => {
+                return req
+                    .into_status_response(400)?
+                    .write_all(b"usage: /pump?cmd=on|off|auto")
+                    .map(|_| ());
+            }
+        };
+        // 低水位时拒绝手动开水，保护水泵（干烧）
+        if new_mode == PumpMode::ManualOn && st.lock().unwrap().level == "Low" {
+            return req
+                .into_status_response(409)?
+                .write_all(b"pump ON denied: water level is LOW")
+                .map(|_| ());
+        }
+        *pm.lock().unwrap() = new_mode;
+        println!("[web] pump mode -> {cmd}");
+        req.into_ok_response()?.write_all(b"ok").map(|_| ())
     })?;
 
     // OTA：/update?url=http://192.168.x.x:8000/watering-firmware.bin
@@ -90,6 +123,7 @@ fn render_json(s: &Snapshot) -> String {
         "level": s.level,
         "state": s.state,
         "pump_on": s.pump_on,
+        "pump_manual": s.pump_manual,
         "daily_count": s.daily_count,
         "daily_limit": s.daily_limit,
         "wifi_ok": s.wifi_ok,
@@ -110,6 +144,7 @@ fn render_json(s: &Snapshot) -> String {
 fn render_page(s: &Snapshot) -> String {
     let pct = (s.moisture * 100.0).round();
     let pump = if s.pump_on { "开 💧" } else { "关" };
+    let pump_mode_badge = if s.pump_manual { "（手动）" } else { "" };
     let level = if s.level == "Low" { "缺水 ⚠️" } else { "正常" };
     let weather = if !s.weather_desc.is_empty() {
         format!(
@@ -139,7 +174,7 @@ button{{width:100%;padding:10px;border:0;border-radius:8px;background:#34c759;co
 <h1>🌱 自动浇花器</h1>
 <div class="c"><div class="m">土壤湿度</div><div class="big">{pct}%</div></div>
 <div class="c">
-<div class="r"><span>水泵</span><b>{pump}</b></div>
+<div class="r"><span>水泵</span><b>{pump}{pump_mode_badge}</b></div>
 <div class="r"><span>水箱水位</span><b>{level}</b></div>
 <div class="r"><span>今日浇水</span><b>{}/{}</b></div>
 <div class="r"><span>天气</span><b>{weather}</b></div>
@@ -148,10 +183,18 @@ button{{width:100%;padding:10px;border:0;border-radius:8px;background:#34c759;co
 <div class="r"><span>固件版本</span><b>{}</b></div>
 <div class="m">IP {} · 每 5 秒自动刷新 · 数据接口 /api/status</div>
 </div>
+<div class="c"><div class="m">水泵控制</div>
+<div style="display:flex;gap:8px">
+<button style="background:#e5484d" onclick="pump('on')">手动开</button>
+<button style="background:#888" onclick="pump('off')">手动关</button>
+<button onclick="pump('auto')">恢复自动</button>
+</div>
+<div class="m">手动开 = 无视湿度立即浇水（缺水时拒绝）；恢复自动 = 回到状态机控制</div></div>
 <div class="c"><div class="m">固件升级（OTA）</div>
 <input id="u" placeholder="http://192.168.x.x:8000/watering-firmware.bin">
 <button onclick="fetch('/update?url='+encodeURIComponent(document.getElementById('u').value)).then(r=>r.text()).then(t=>alert(t))">下载并升级</button>
 <div class="m">升级完成后设备自动重启，失败自动回滚旧版本</div></div>
+<script>function pump(c){{fetch('/pump?cmd='+c).then(r=>r.status==200?r.text():r.text()).then(t=>{{alert(t);location.reload()}})}}</script>
 </body></html>"#,
         s.daily_count, s.daily_limit, s.uptime_s / 60, s.version, s.ip
     )

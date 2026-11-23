@@ -90,6 +90,8 @@ pub struct Snapshot {
     pub battery_v: Option<f32>,
     /// 电池电量百分比（按 3.0~4.2V 锂电曲线估算）
     pub battery_pct: Option<u8>,
+    /// 水泵处于手动模式（非自动浇花控制）
+    pub pump_manual: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -178,6 +180,34 @@ impl Pump for IdfPump {
 }
 
 // ---------------------------------------------------------------------------
+// 水泵手动控制：网页/串口切换模式，主循环据此决定谁驱动泵
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum PumpMode {
+    /// 自动浇花状态机控制（默认）
+    Auto,
+    /// 手动强制开（低水位时拒绝，保护泵）
+    ManualOn,
+    /// 手动强制关
+    ManualOff,
+}
+
+/// 泵的共享包装：控制器（自动）与主循环（手动）都能安全驱动。
+struct SharedPump {
+    inner: Arc<Mutex<IdfPump>>,
+}
+
+impl Pump for SharedPump {
+    fn set_on(&mut self, on: bool) {
+        self.inner.lock().unwrap().set_on(on);
+    }
+    fn is_on(&self) -> bool {
+        self.inner.lock().unwrap().is_on()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 存储：NVS 版（深度睡眠唤醒等同重启，每日计数必须落盘才不丢）。
 // 键：daily_count / day_start_s / last_water_s（均为 u64 秒）。
 // 与 WiFi 驱动共用默认 NVS 分区，但用独立 namespace "watering"，互不干扰。
@@ -227,11 +257,12 @@ impl NonVolatileStorage for NvsStorage {
 // 入口
 // ---------------------------------------------------------------------------
 
-/// 串口控制台：`ota <url>` 触发升级 / `status` 查看快照 / `reboot` 重启。
+/// 串口控制台：`ota <url>` 触发升级 / `status` 查看快照 / `reboot` 重启
+/// / `pump on|off|auto` 水泵手动控制。
 /// 为无法路由到设备 LAN IP 的环境提供本地控制通道。
-fn console_task(state: Arc<Mutex<Snapshot>>) {
+fn console_task(state: Arc<Mutex<Snapshot>>, manual: Arc<Mutex<PumpMode>>) {
     use std::io::Read;
-    println!("[console] commands: ota <url> | status | reboot");
+    println!("[console] commands: ota <url> | status | pump on/off/auto | reboot");
     let mut stdin = std::io::stdin();
     let mut line: Vec<u8> = Vec::new();
     let mut byte = [0u8; 1];
@@ -277,8 +308,27 @@ fn console_task(state: Arc<Mutex<Snapshot>>) {
                         }
                     } else if cmd == "reboot" {
                         unsafe { esp_idf_svc::sys::esp_restart() };
+                    } else if let Some(mode) = cmd.strip_prefix("pump ") {
+                        let new_mode = match mode.trim() {
+                            "on" => PumpMode::ManualOn,
+                            "off" => PumpMode::ManualOff,
+                            "auto" => PumpMode::Auto,
+                            _ => {
+                                println!("[console] usage: pump on|off|auto");
+                                continue;
+                            }
+                        };
+                        // 低水位时拒绝手动开水，保护水泵
+                        if new_mode == PumpMode::ManualOn
+                            && state.lock().unwrap().level == "Low"
+                        {
+                            println!("[console] pump ON denied: water level Low");
+                        } else {
+                            *manual.lock().unwrap() = new_mode;
+                            println!("[console] pump mode -> {mode}");
+                        }
                     } else {
-                        println!("[console] unknown command (try: ota <url> | fetch <url> | status | reboot)");
+                        println!("[console] unknown command (try: ota <url> | fetch <url> | status | pump on/off/auto | reboot)");
                     }
                 } else {
                     line.push(byte[0]);
@@ -337,6 +387,10 @@ fn main() -> Result<()> {
     let pump = IdfPump {
         pin: PinDriver::input_output(peripherals.pins.gpio26)?,
     };
+    // 泵共享：自动状态机与手动控制（网页/串口）都经由同一把锁驱动
+    let pump_shared = Arc::new(Mutex::new(pump));
+    // 水泵控制模式：默认自动浇花，网页/串口可切手动
+    let pump_mode = Arc::new(Mutex::new(PumpMode::Auto));
     let mut battery = IdfBattery {
         channel: AdcChannelDriver::new(adc, peripherals.pins.gpio39, &chan_cfg)?,
     };
@@ -451,16 +505,20 @@ fn main() -> Result<()> {
     let mut _web_server = None;
     if wifi_ok {
         let ota_busy = Arc::new(Mutex::new(false));
-        _web_server = Some(web::start(state.clone(), ota_busy).context("start web server")?);
+        _web_server = Some(
+            web::start(state.clone(), ota_busy, pump_mode.clone())
+                .context("start web server")?,
+        );
         println!("[web] status page on http://{}:8080/", state.lock().unwrap().ip);
     }
 
     // —— 串口控制台（本地运维通道，不依赖局域网路由）——
     {
         let st = state.clone();
+        let pm = pump_mode.clone();
         let _ = thread::Builder::new()
             .stack_size(16 * 1024)
-            .spawn(move || console_task(st));
+            .spawn(move || console_task(st, pm));
     }
 
     // —— 控制器（核心浇花逻辑，与平台无关）——
@@ -480,7 +538,14 @@ fn main() -> Result<()> {
     };
     let daily_limit = config.daily_watering_limit;
 
-    let mut controller = Controller::new(clock, soil, water, pump, storage, config);
+    let mut controller = Controller::new(
+        clock,
+        soil,
+        water,
+        SharedPump { inner: pump_shared.clone() },
+        storage,
+        config,
+    );
     println!(
         "[boot] controller ready (daily_count restored = {}), awake window {AWAKE_WINDOW_SECS}s",
         controller.daily_count()
@@ -491,16 +556,23 @@ fn main() -> Result<()> {
     let mut last_status = u64::MAX;
     loop {
         let t = boot_instant.elapsed().as_secs();
-        match controller.update() {
-            watering_core::Action::PumpOn => {
-                println!("[{t:>4}s] PUMP ON  moisture={:.2}", controller.last_moisture())
+        let mode = *pump_mode.lock().unwrap();
+        if mode == PumpMode::Auto {
+            match controller.update() {
+                watering_core::Action::PumpOn => {
+                    println!("[{t:>4}s] PUMP ON  moisture={:.2}", controller.last_moisture())
+                }
+                watering_core::Action::PumpOff => println!(
+                    "[{t:>4}s] PUMP OFF moisture={:.2} count={}",
+                    controller.last_moisture(),
+                    controller.daily_count()
+                ),
+                watering_core::Action::None => {}
             }
-            watering_core::Action::PumpOff => println!(
-                "[{t:>4}s] PUMP OFF moisture={:.2} count={}",
-                controller.last_moisture(),
-                controller.daily_count()
-            ),
-            watering_core::Action::None => {}
+        } else {
+            // 手动模式：跳过自动状态机，直接驱动泵
+            let on = mode == PumpMode::ManualOn;
+            pump_shared.lock().unwrap().set_on(on);
         }
         // 每 2s 打一行状态 + 更新共享快照 + 刷 OLED
         if t / 2 != last_status / 2 {
@@ -513,10 +585,16 @@ fn main() -> Result<()> {
             );
             {
                 let mut s = state.lock().unwrap();
+                let manual = *pump_mode.lock().unwrap() != PumpMode::Auto;
                 s.moisture = controller.last_moisture();
                 s.level = format!("{:?}", controller.last_level());
-                s.state = format!("{:?}", controller.state());
-                s.pump_on = controller.pump_is_on();
+                s.state = if manual {
+                    "手动".to_string()
+                } else {
+                    format!("{:?}", controller.state())
+                };
+                s.pump_on = pump_shared.lock().unwrap().is_on();
+                s.pump_manual = manual;
                 s.daily_count = controller.daily_count();
                 s.daily_limit = daily_limit;
                 s.uptime_s = t;
@@ -540,10 +618,11 @@ fn main() -> Result<()> {
             }
             last_status = t;
         }
-        // 窗口结束：未在浇水就准备入睡；泵正在浇则推迟到本轮浇完
-        // （Soak 渗透等待时泵已关，可以睡，醒来重测湿度再决定是否续浇）
+        // 窗口结束：未在浇水就准备入睡；泵正在浇则推迟到本轮浇完；
+        // 手动模式下不睡（网页正在被人为操控，睡过去就失联了）
         if Instant::now() >= awake_deadline
             && controller.state() != watering_core::WateringState::Watering
+            && *pump_mode.lock().unwrap() == PumpMode::Auto
         {
             break;
         }
