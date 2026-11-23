@@ -7,9 +7,15 @@ use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
 
 /// 连接到家庭 WiFi（2.4G）。返回的句柄必须一直持有，否则 WiFi 会停止。
-pub fn connect(modem: Modem, ssid: &str, pass: &str) -> Result<BlockingWifi<EspWifi<'static>>> {
+/// `nvs`：默认 NVS 分区实例，由调用方（main）take 后传入，
+/// 与浇花计数持久化共用同一分区（EspDefaultNvsPartition 是单例，不可二次 take）。
+pub fn connect(
+    modem: Modem,
+    ssid: &str,
+    pass: &str,
+    nvs: EspDefaultNvsPartition,
+) -> Result<BlockingWifi<EspWifi<'static>>> {
     let sys_loop = EspSystemEventLoop::take()?;
-    let nvs = EspDefaultNvsPartition::take()?;
 
     let mut wifi = BlockingWifi::wrap(
         EspWifi::new(modem, sys_loop.clone(), Some(nvs))?,

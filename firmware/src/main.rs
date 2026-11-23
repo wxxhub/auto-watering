@@ -1,4 +1,4 @@
-//! 自动浇花固件 v0.2（esp-idf-svc / std 版）
+//! 自动浇花固件 v0.4「深度睡眠薄荷版」（esp-idf-svc / std 版）
 //!
 //! 接线（与 v0.1 一致）：
 //!   - 土壤湿度传感器 AOUT → GPIO33（ADC1_CH5，11dB 衰减，12 位）
@@ -14,6 +14,13 @@
 //!
 //! 设备网页：浏览器访问设备 IP——状态页 /、JSON API /api/status、
 //! OTA 触发 /update?url=http://.../watering-firmware.bin
+//!
+//! 深度睡眠主流程（电池长续航核心，薄荷怕涝调优）：
+//!   醒着 45s 窗口内完成：初始化 → WiFi/NTP 对时 → 天气拉取一次 →
+//!   网页/串口控制台可用 → 控制器循环（含分段浇水）；窗口结束时若泵
+//!   正在浇水则推迟到本轮浇完，然后 GPIO26 拉低、深度睡眠 30 分钟。
+//!   每日浇水计数持久化在 NVS，深度睡眠重启不丢；时间统一用 NTP 校准
+//!   后的绝对时间（Unix epoch），跨睡眠唤醒的日界/间隔判断仍有效。
 
 mod display;
 mod ota_update;
@@ -23,7 +30,7 @@ mod wifi;
 
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use esp_idf_svc::hal::adc::attenuation::adc_atten_t_ADC_ATTEN_DB_11;
@@ -34,6 +41,7 @@ use esp_idf_svc::hal::gpio::{Gpio25, Gpio26, Input, InputOutput, PinDriver, Pull
 use esp_idf_svc::hal::i2c::{I2cConfig, I2cDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::prelude::*;
+use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs};
 
 use watering_core::{
     Clock, Controller, NonVolatileStorage, PersistedState, Pump, SoilMoistureSensor, WaterLevel,
@@ -43,6 +51,11 @@ use watering_core::{
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const WIFI_SSID: Option<&str> = option_env!("WIFI_SSID");
 const WIFI_PASS: Option<&str> = option_env!("WIFI_PASS");
+
+/// 深度睡眠时长（秒）：30 分钟醒一次检查湿度/浇水。
+const SLEEP_SECS: u64 = 30 * 60;
+/// 每次唤醒的醒着窗口（秒）：窗口内联网跑控制循环，窗口结束即入睡。
+const AWAKE_WINDOW_SECS: u64 = 45;
 
 /// 土壤湿度读数标定（12 位 ADC 原始值），等传感器接好后实测再调。
 const MOISTURE_RAW_DRY: u16 = 3500;
@@ -80,22 +93,19 @@ pub struct Snapshot {
 }
 
 // ---------------------------------------------------------------------------
-// 时钟：基于 std Instant
+// 时钟：基于 NTP 校准后的系统绝对时间（Unix epoch）。
+// 深度睡眠唤醒等同重启，开机相对时间会归零；只有绝对时间才能让
+// NVS 持久化的"日界起点 / 上次浇水时间"跨睡眠唤醒仍然有意义。
 // ---------------------------------------------------------------------------
 
-struct StdClock {
-    boot: Instant,
-}
+struct SystemClock;
 
-impl StdClock {
-    fn new() -> Self {
-        Self { boot: Instant::now() }
-    }
-}
-
-impl Clock for StdClock {
+impl Clock for SystemClock {
     fn now(&self) -> Duration {
-        self.boot.elapsed()
+        // NTP 未同步时 SystemTime 从 1970 起步，unwrap 不会失败（时钟恒晚于 epoch）
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
     }
 }
 
@@ -168,25 +178,48 @@ impl Pump for IdfPump {
 }
 
 // ---------------------------------------------------------------------------
-// 存储：RAM 版（重启丢失每日计数，后续可换 NVS）
+// 存储：NVS 版（深度睡眠唤醒等同重启，每日计数必须落盘才不丢）。
+// 键：daily_count / day_start_s / last_water_s（均为 u64 秒）。
+// 与 WiFi 驱动共用默认 NVS 分区，但用独立 namespace "watering"，互不干扰。
 // ---------------------------------------------------------------------------
 
-struct RamStorage {
-    state: PersistedState,
+struct NvsStorage {
+    nvs: EspNvs<esp_idf_svc::nvs::NvsDefault>,
 }
 
-impl RamStorage {
-    fn new() -> Self {
-        Self { state: PersistedState::default() }
+impl NvsStorage {
+    fn new(partition: EspDefaultNvsPartition) -> Result<Self> {
+        let nvs = EspNvs::new(partition, "watering", true)
+            .map_err(|e| anyhow::anyhow!("open nvs ns 'watering': {e}"))?;
+        Ok(Self { nvs })
     }
 }
 
-impl NonVolatileStorage for RamStorage {
+impl NonVolatileStorage for NvsStorage {
     fn load(&self) -> PersistedState {
-        self.state
+        // 读失败（键不存在等）按 0 处理：首次上电即全新一天
+        let daily_count = self.nvs.get_u64("daily_count").ok().flatten().unwrap_or(0) as u32;
+        let day_start_s = self.nvs.get_u64("day_start_s").ok().flatten().unwrap_or(0);
+        // 0 视为"从未浇过"（epoch 起点不可能真的浇过水）
+        let last_water_s = self.nvs.get_u64("last_water_s").ok().flatten().unwrap_or(0);
+        PersistedState {
+            daily_count,
+            current_day_start: Duration::from_secs(day_start_s),
+            last_water_time: (last_water_s > 0).then(|| Duration::from_secs(last_water_s)),
+        }
     }
+
     fn save(&mut self, state: &PersistedState) {
-        self.state = *state;
+        let last_s = state.last_water_time.map(|t| t.as_secs()).unwrap_or(0);
+        // 只在停泵/跨天等低频时机调用，NVS 写磨损可忽略；失败仅告警不中断
+        let r = self
+            .nvs
+            .set_u64("daily_count", state.daily_count as u64)
+            .and(self.nvs.set_u64("day_start_s", state.current_day_start.as_secs()))
+            .and(self.nvs.set_u64("last_water_s", last_s));
+        if let Err(e) = r {
+            println!("[nvs] save failed: {e}");
+        }
     }
 }
 
@@ -260,8 +293,13 @@ fn console_task(state: Arc<Mutex<Snapshot>>) {
 }
 
 fn main() -> Result<()> {
+    let boot_instant = Instant::now();
     esp_idf_svc::sys::link_patches();
-    println!("[boot] watering firmware v{VERSION} (esp-idf-svc)");
+    println!("[boot] watering firmware v{VERSION} (esp-idf-svc, mint edition)");
+    // 唤醒原因：深度睡眠定时唤醒应为 DeepSleep/Timer，首次上电为 PowerOn
+    let reason = unsafe { esp_idf_svc::sys::esp_reset_reason() };
+    let wakeup = unsafe { esp_idf_svc::sys::esp_sleep_get_wakeup_cause() };
+    println!("[boot] reset_reason={reason:?} wakeup_cause={wakeup:?}");
 
     // OTA 回滚保护：若当前运行在 OTA 槽，标记有效（新固件能跑到这里就算启动成功）
     let mut ota = esp_idf_svc::ota::EspOta::new()?;
@@ -273,6 +311,9 @@ fn main() -> Result<()> {
     }
     // EspOta 是进程级单例，必须释放，否则后续 console/web 触发 OTA 时无法再创建
     drop(ota);
+
+    // 默认 NVS 分区（单例）：浇花计数持久化与 WiFi 驱动共用，先 take 再 clone 分发
+    let nvs_partition = EspDefaultNvsPartition::take().context("take default nvs partition")?;
 
     let peripherals = Peripherals::take()?;
 
@@ -327,7 +368,8 @@ fn main() -> Result<()> {
     }));
     let mut wifi_ok = false;
     if let (Some(ssid), Some(pass)) = (WIFI_SSID, WIFI_PASS) {
-        match wifi::connect(peripherals.modem, ssid, pass) {
+        // NVS 分区由 main 统一 take 后传入（分区是单例，wifi.rs 里不可再 take）
+        match wifi::connect(peripherals.modem, ssid, pass, nvs_partition.clone()) {
             Ok(w) => {
                 let info = w.wifi().sta_netif().get_ip_info()?;
                 let ip = format!("{}", info.ip);
@@ -339,14 +381,16 @@ fn main() -> Result<()> {
                 }
                 wifi_ok = true;
                 keep_alive(w);
-                // 关闭 WiFi 省电模式：保证网页/OTA 响应及时
+                // 关闭 WiFi 省电模式：保证网页/OTA 响应及时（醒着窗口内功耗不敏感）
                 unsafe {
                     esp_idf_svc::sys::esp_wifi_set_ps(
                         esp_idf_svc::sys::wifi_ps_type_t_WIFI_PS_NONE,
                     );
                 }
 
-                // NTP 对时（国内源，轮询同步状态，最多等 15 秒）
+                // NTP 对时（国内源，轮询同步状态，最多等 15 秒）。
+                // 深度睡眠唤醒后必须重新对时：控制器的日界/浇水间隔
+                // 判断都依赖 NTP 校准后的绝对时间。
                 match esp_idf_svc::sntp::EspSntp::new(&esp_idf_svc::sntp::SntpConf {
                     servers: ["ntp.aliyun.com", "ntp.tencent.com", "cn.pool.ntp.org"],
                     ..Default::default()
@@ -366,46 +410,34 @@ fn main() -> Result<()> {
                             }
                             thread::sleep(Duration::from_millis(500));
                         }
-                        keep_alive(sntp); // 保持存活，后台持续对时
+                        keep_alive(sntp); // 保持存活，窗口内后台持续对时
                     }
                     Err(e) => println!("[time] sntp init failed: {e}"),
                 }
 
-                // 天气后台线程：IP 自动定位（城市级，搬家自动跟随）→ 每 30 分钟刷新
-                let st = state.clone();
-                let _ = thread::Builder::new()
-                    .stack_size(32 * 1024)
-                    .spawn(move || {
-                    let mut loc: Option<weather::Location> = None;
-                    loop {
-                        if loc.is_none() {
-                            match weather::locate() {
-                                Ok(l) => {
-                                    println!("[geo] {} ({:.3},{:.3})", l.city, l.lat, l.lon);
-                                    st.lock().unwrap().city = l.city.clone();
-                                    loc = Some(l);
-                                }
-                                Err(e) => println!("[geo] locate failed: {e:#}"),
+                // 天气：本唤醒窗口内同步拉取一次（IP 定位 → Open-Meteo）。
+                // 不再驻留后台 30 分钟刷新线程——深度睡眠下进程直接断电，
+                // 线程既等不到下一轮刷新，还可能在入睡时持锁睡死。
+                match weather::locate() {
+                    Ok(l) => {
+                        println!("[geo] {} ({:.3},{:.3})", l.city, l.lat, l.lon);
+                        state.lock().unwrap().city = l.city.clone();
+                        match weather::fetch(l.lat, l.lon) {
+                            Ok(w) => {
+                                println!(
+                                    "[weather] {} {:.0}°C 降水 {:.1}mm (code {})",
+                                    w.desc, w.temp_c, w.rain_mm, w.code
+                                );
+                                let mut s = state.lock().unwrap();
+                                s.weather_desc = w.desc;
+                                s.temp_c = Some(w.temp_c);
+                                s.rain_mm = Some(w.rain_mm);
                             }
+                            Err(e) => println!("[weather] failed: {e:#}"),
                         }
-                        if let Some(l) = loc.as_ref() {
-                            match weather::fetch(l.lat, l.lon) {
-                                Ok(w) => {
-                                    println!(
-                                        "[weather] {} {:.0}°C 降水 {:.1}mm (code {})",
-                                        w.desc, w.temp_c, w.rain_mm, w.code
-                                    );
-                                    let mut s = st.lock().unwrap();
-                                    s.weather_desc = w.desc;
-                                    s.temp_c = Some(w.temp_c);
-                                    s.rain_mm = Some(w.rain_mm);
-                                }
-                                Err(e) => println!("[weather] failed: {e:#}"),
-                            }
-                        }
-                        thread::sleep(Duration::from_secs(30 * 60));
                     }
-                });
+                    Err(e) => println!("[geo] locate failed: {e:#}"),
+                }
             }
             Err(e) => println!("[wifi] connect failed: {e:#} (serial-only mode)"),
         }
@@ -432,12 +464,16 @@ fn main() -> Result<()> {
     }
 
     // —— 控制器（核心浇花逻辑，与平台无关）——
-    let clock = StdClock::new();
-    let storage = RamStorage::new();
+    // 时钟用 NTP 校准后的绝对时间，存储用 NVS：深度睡眠重启后
+    // 每日计数/日界/浇水间隔判断都跨唤醒持续有效。
+    let clock = SystemClock;
+    let storage = NvsStorage::new(nvs_partition)?;
+    // 薄荷参数：阈值 0.50（喜湿怕涝），单轮 30s + 渗透等待 3min 少量多次
     let config = WateringConfig {
-        moisture_threshold: 0.30,
+        moisture_threshold: 0.50,
         min_watering_interval: Duration::from_secs(60 * 60),
         max_single_water_time: Duration::from_secs(30),
+        soak_duration: Duration::from_secs(3 * 60),
         daily_watering_limit: 5,
         day_duration: Duration::from_secs(24 * 60 * 60),
         low_water_protection: true,
@@ -445,11 +481,16 @@ fn main() -> Result<()> {
     let daily_limit = config.daily_watering_limit;
 
     let mut controller = Controller::new(clock, soil, water, pump, storage, config);
-    println!("[boot] controller ready, entering loop");
+    println!(
+        "[boot] controller ready (daily_count restored = {}), awake window {AWAKE_WINDOW_SECS}s",
+        controller.daily_count()
+    );
 
+    // —— 醒着窗口内的控制循环 ------
+    let awake_deadline = boot_instant + Duration::from_secs(AWAKE_WINDOW_SECS);
     let mut last_status = u64::MAX;
     loop {
-        let t = controller.clock().now().as_secs();
+        let t = boot_instant.elapsed().as_secs();
         match controller.update() {
             watering_core::Action::PumpOn => {
                 println!("[{t:>4}s] PUMP ON  moisture={:.2}", controller.last_moisture())
@@ -499,8 +540,28 @@ fn main() -> Result<()> {
             }
             last_status = t;
         }
+        // 窗口结束：未在浇水就准备入睡；泵正在浇则推迟到本轮浇完
+        // （Soak 渗透等待时泵已关，可以睡，醒来重测湿度再决定是否续浇）
+        if Instant::now() >= awake_deadline
+            && controller.state() != watering_core::WateringState::Watering
+        {
+            break;
+        }
         thread::sleep(Duration::from_millis(500));
     }
+
+    // —— 深度睡眠 ------
+    // GPIO26 显式拉低兜底保证泵关；深睡后非 RTC 引脚驱动失效，
+    // 继电器输入自然回落，泵保持断开。
+    unsafe { esp_idf_svc::sys::gpio_set_level(26, 0) };
+    println!(
+        "[sleep] deep sleep {}min (count={})",
+        SLEEP_SECS / 60,
+        controller.daily_count()
+    );
+    // 睡着时设备离线（网页/串口不可达）是预期行为：续航换在线
+    // esp_deep_sleep 的绑定类型为 `!`（永不返回）
+    unsafe { esp_idf_svc::sys::esp_deep_sleep(SLEEP_SECS * 1_000_000) }
 }
 
 /// WiFi 句柄保持存活（drop 即断网），泄漏一点点内存换常连接。

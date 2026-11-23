@@ -15,6 +15,7 @@ fn main() {
         moisture_threshold: 0.30,
         min_watering_interval: Duration::from_secs(60),
         max_single_water_time: Duration::from_secs(15),
+        soak_duration: Duration::from_secs(60),
         daily_watering_limit: 5,
         day_duration: Duration::from_secs(24 * 60 * 60),
         low_water_protection: true,
@@ -65,6 +66,7 @@ fn main() {
         let state_str = match controller.state() {
             watering_core::WateringState::Idle => "Idle",
             watering_core::WateringState::Watering => "WATERING",
+            watering_core::WateringState::Soak => "SOAK",
         };
         let action_str = match action {
             Action::None => "-",
