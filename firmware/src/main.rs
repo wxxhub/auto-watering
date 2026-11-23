@@ -56,6 +56,9 @@ const WIFI_PASS: Option<&str> = option_env!("WIFI_PASS");
 const SLEEP_SECS: u64 = 30 * 60;
 /// 每次唤醒的醒着窗口（秒）：窗口内联网跑控制循环，窗口结束即入睡。
 const AWAKE_WINDOW_SECS: u64 = 45;
+/// 常开模式：false = 永不深度睡眠（网页常在，耗电 ~100mA，电池撑 1-2 天）。
+/// 挂盆长期运行时改 true（每 30min 醒 45s，电池撑约 3 周）。
+const DEEP_SLEEP_ENABLED: bool = false;
 
 /// 土壤湿度读数标定（12 位 ADC 原始值），等传感器接好后实测再调。
 const MOISTURE_RAW_DRY: u16 = 3500;
@@ -619,8 +622,10 @@ fn main() -> Result<()> {
             last_status = t;
         }
         // 窗口结束：未在浇水就准备入睡；泵正在浇则推迟到本轮浇完；
-        // 手动模式下不睡（网页正在被人为操控，睡过去就失联了）
-        if Instant::now() >= awake_deadline
+        // 手动模式下不睡（网页正在被人为操控，睡过去就失联了）；
+        // 常开模式（DEEP_SLEEP_ENABLED=false）永不入睡
+        if DEEP_SLEEP_ENABLED
+            && Instant::now() >= awake_deadline
             && controller.state() != watering_core::WateringState::Watering
             && *pump_mode.lock().unwrap() == PumpMode::Auto
         {
