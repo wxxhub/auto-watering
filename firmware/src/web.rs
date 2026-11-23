@@ -2,6 +2,8 @@
 //! 另提供 JSON API 和 OTA 触发入口。
 
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::Result;
 use embedded_svc::http::Method;
@@ -10,9 +12,22 @@ use esp_idf_svc::http::server::{Configuration as HttpdConfig, EspHttpServer};
 
 use crate::{PumpMode, Snapshot};
 
+/// OTA 进度（/update 后台线程写，网页 /api/ota 读）。
+#[derive(Clone, Default)]
+pub struct OtaProgress {
+    /// ""=空闲, "downloading"=下载写入中, "rebooting"=完成待重启, "failed"=失败
+    pub phase: String,
+    /// 已写入字节数
+    pub done: usize,
+    /// 总字节数（Content-Length），未知为 0
+    pub total: usize,
+    /// 失败原因（phase=failed 时非空）
+    pub error: String,
+}
+
 pub fn start(
     state: Arc<Mutex<Snapshot>>,
-    ota_busy: Arc<Mutex<bool>>,
+    ota_progress: Arc<Mutex<OtaProgress>>,
     pump_mode: Arc<Mutex<PumpMode>>,
 ) -> Result<EspHttpServer<'static>> {
     // 端口 8080：本局域网存在 80 端口劫持（疑似路由器透明代理），80 不可达
@@ -70,7 +85,8 @@ pub fn start(
     })?;
 
     // OTA：/update?url=http://192.168.x.x:8000/watering-firmware.bin
-    let busy = ota_busy.clone();
+    // 立即返回，下载刷写在后台线程进行，进度经 /api/ota 轮询获取
+    let prog = ota_progress.clone();
     server.fn_handler("/update", Method::Get, move |req| {
         let uri = req.uri().to_string();
         let url = uri.split("url=").nth(1).map(str::to_string);
@@ -80,34 +96,66 @@ pub fn start(
                 .write_all(b"missing ?url=http://...")
                 .map(|_| ());
         };
-        let mut started = busy.lock().unwrap();
-        if *started {
-            return req
-                .into_status_response(409)?
-                .write_all(b"update already in progress")
-                .map(|_| ());
+        {
+            let mut p = prog.lock().unwrap();
+            if p.phase == "downloading" {
+                return req
+                    .into_status_response(409)?
+                    .write_all(b"update already in progress")
+                    .map(|_| ());
+            }
+            *p = OtaProgress {
+                phase: "downloading".into(),
+                ..Default::default()
+            };
         }
-        *started = true;
-        drop(started);
 
-        let busy_in_thread = busy.clone();
+        let prog_in_thread = prog.clone();
         let _ = std::thread::Builder::new()
             .stack_size(32 * 1024)
             .spawn(move || {
-            match crate::ota_update::update_from_url(&url) {
+            let cb = |done: usize, total: usize| {
+                let mut p = prog_in_thread.lock().unwrap();
+                p.done = done;
+                p.total = total;
+            };
+            match crate::ota_update::update_from_url(&url, cb) {
                 Ok(()) => {
                     println!("[ota] success, rebooting into new image");
+                    prog_in_thread.lock().unwrap().phase = "rebooting".into();
+                    thread::sleep(Duration::from_secs(1)); // 给轮询留出最后一拍
                     unsafe { esp_idf_svc::sys::esp_restart() };
                 }
                 Err(e) => {
                     println!("[ota] failed: {e:#}");
-                    *busy_in_thread.lock().unwrap() = false;
+                    let mut p = prog_in_thread.lock().unwrap();
+                    p.phase = "failed".into();
+                    p.error = format!("{e:#}");
                 }
             }
         });
 
         req.into_ok_response()?
             .write_all(b"OTA started, device will reboot when done.")
+            .map(|_| ())
+    })?;
+
+    // OTA 进度查询（网页进度条每秒轮询）
+    let prog = ota_progress.clone();
+    let st = state.clone();
+    server.fn_handler("/api/ota", Method::Get, move |req| {
+        let p = prog.lock().unwrap().clone();
+        let version = st.lock().unwrap().version;
+        let json = serde_json::json!({
+            "version": version,
+            "phase": p.phase,
+            "done": p.done,
+            "total": p.total,
+            "error": p.error,
+        })
+        .to_string();
+        req.into_response(200, Some("application/json"), &[("Cache-Control", "no-store")])?
+            .write_all(json.as_bytes())
             .map(|_| ())
     })?;
 
@@ -192,9 +240,32 @@ button{{width:100%;padding:10px;border:0;border-radius:8px;background:#34c759;co
 <div class="m">手动开 = 无视湿度立即浇水（缺水时拒绝）；恢复自动 = 回到状态机控制</div></div>
 <div class="c"><div class="m">固件升级（OTA）</div>
 <input id="u" placeholder="http://192.168.x.x:8000/watering-firmware.bin">
-<button onclick="fetch('/update?url='+document.getElementById('u').value).then(r=>r.text()).then(t=>alert(t))">下载并升级</button>
+<button onclick="ota()">下载并升级</button>
+<div id="otaui" style="display:none;margin-top:10px">
+<div class="m" id="otatext">准备中…</div>
+<div style="background:#333;border-radius:6px;height:12px;overflow:hidden;margin-top:4px"><div id="otabar" style="background:#34c759;height:12px;width:0%;transition:width .5s"></div></div>
+</div>
 <div class="m">升级完成后设备自动重启，失败自动回滚旧版本</div></div>
-<script>function pump(c){{fetch('/pump?cmd='+c).then(r=>r.status==200?r.text():r.text()).then(t=>{{alert(t);location.reload()}})}}</script>
+<script>function pump(c){{fetch('/pump?cmd='+c).then(r=>r.status==200?r.text():r.text()).then(t=>{{alert(t);location.reload()}})}}
+function ota(){{sessionStorage.setItem('ota','1');pollOta();fetch('/update?url='+document.getElementById('u').value)}}
+function pollOta(){{
+document.getElementById('otaui').style.display='block';
+fetch('/api/ota').then(r=>r.json()).then(j=>{{
+var t=document.getElementById('otatext'),b=document.getElementById('otabar');
+if(j.phase=='downloading'){{
+var p=j.total>0?Math.round(j.done*100/j.total):0;
+t.textContent='下载写入中 '+(j.done/1024|0)+' KB'+(j.total>0?' / '+(j.total/1024|0)+' KB（'+p+'%）':'');
+b.style.width=(p||5)+'%';setTimeout(pollOta,1000);
+}}else if(j.phase=='rebooting'){{
+t.textContent='刷写完成，设备重启中…';b.style.width='100%';setTimeout(pollOta,2000);
+}}else if(j.phase=='failed'){{
+t.textContent='升级失败：'+j.error+'（旧版本不受影响）';b.style.background='#e5484d';sessionStorage.removeItem('ota');
+}}else{{
+t.textContent='升级完成，设备已恢复（v'+j.version+'）';b.style.width='100%';b.style.background='#34c759';sessionStorage.removeItem('ota');setTimeout(()=>location.reload(),1500);
+}}
+}}).catch(()=>{{document.getElementById('otatext').textContent='设备重启中，等待恢复…（约 1 分钟）';setTimeout(pollOta,3000)}});
+}}
+if(sessionStorage.getItem('ota'))pollOta();</script>
 </body></html>"#,
         s.daily_count, s.daily_limit, s.uptime_s / 60, s.version, s.ip
     )

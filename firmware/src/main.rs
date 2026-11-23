@@ -283,7 +283,12 @@ fn console_task(state: Arc<Mutex<Snapshot>>, manual: Arc<Mutex<PumpMode>>) {
                     }
                     println!("[console] cmd: {cmd}");
                     if let Some(url) = cmd.strip_prefix("ota ") {
-                        match ota_update::update_from_url(url) {
+                        match ota_update::update_from_url(url, |done, total| {
+                            // 串口无 UI，仅每 64KB 打一行进度
+                            if total == 0 || done % (64 * 1024) < 4096 {
+                                println!("[console] ota {done}/{total} bytes");
+                            }
+                        }) {
                             Ok(()) => {
                                 println!("[console] OTA ok, rebooting into new image");
                                 unsafe { esp_idf_svc::sys::esp_restart() };
@@ -507,9 +512,9 @@ fn main() -> Result<()> {
     // （此前声明在 if 块内，出了块服务就被销毁，网页从未真正监听）
     let mut _web_server = None;
     if wifi_ok {
-        let ota_busy = Arc::new(Mutex::new(false));
+        let ota_progress = Arc::new(Mutex::new(web::OtaProgress::default()));
         _web_server = Some(
-            web::start(state.clone(), ota_busy, pump_mode.clone())
+            web::start(state.clone(), ota_progress, pump_mode.clone())
                 .context("start web server")?,
         );
         println!("[web] status page on http://{}:8080/", state.lock().unwrap().ip);

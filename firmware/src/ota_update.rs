@@ -9,7 +9,9 @@ use embedded_svc::http::Method;
 use esp_idf_svc::http::client::{Configuration as HttpCliConfig, EspHttpConnection};
 use esp_idf_svc::ota::EspOta;
 
-pub fn update_from_url(url: &str) -> Result<()> {
+/// `on_progress(done, total)`：每写入 4KB 回调一次；total 来自 Content-Length，
+/// 服务器未提供时为 0（上层只显示已下载字节数）。供网页进度条使用。
+pub fn update_from_url(url: &str, on_progress: impl Fn(usize, usize)) -> Result<()> {
     println!("[ota] downloading {url}");
     let config = HttpCliConfig {
         crt_bundle_attach: Some(esp_idf_svc::sys::esp_crt_bundle_attach),
@@ -23,6 +25,10 @@ pub fn update_from_url(url: &str) -> Result<()> {
     if response.status() != 200 {
         bail!("HTTP {}", response.status());
     }
+    let total_len: usize = response
+        .header("Content-Length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
 
     let mut ota = EspOta::new()?;
     let mut update = ota.initiate_update().context("initiate ota")?;
@@ -36,9 +42,7 @@ pub fn update_from_url(url: &str) -> Result<()> {
         }
         update.write(&buf[..n])?;
         total += n;
-        if total % (64 * 1024) < 4096 {
-            println!("[ota] {} KB written", total / 1024);
-        }
+        on_progress(total, total_len);
     }
     println!("[ota] total {} KB, completing", total / 1024);
     update.complete().context("complete ota")?;
