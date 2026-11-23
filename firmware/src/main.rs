@@ -1,10 +1,12 @@
 //! 自动浇花固件 v0.2（esp-idf-svc / std 版）
 //!
 //! 接线（与 v0.1 一致）：
-//!   - 土壤湿度传感器 AOUT → GPIO34（ADC1_CH6，11dB 衰减，12 位）
+//!   - 土壤湿度传感器 AOUT → GPIO33（ADC1_CH5，11dB 衰减，12 位）
 //!   - 水位开关（浮子开关） → GPIO25（内部上拉；高=正常，低=缺水）
 //!   - 泵/继电器控制       → GPIO26（高=开泵，上电默认关）
 //!   - OLED SSD1306        → SDA=GPIO21 / SCL=GPIO22（可选）
+//!   - 电池电压监测         → GPIO39（VN 脚）：BAT+ 经 100k/100k 分压接入，
+//!                          读数×2 即电池电压；未接线时显示为空
 //!
 //! 联网功能（WiFi 凭据经编译环境变量注入，未设置则纯串口模式）：
 //!   WIFI_SSID / WIFI_PASS   WiFi 名称与密码（2.4G）
@@ -46,6 +48,11 @@ const WIFI_PASS: Option<&str> = option_env!("WIFI_PASS");
 const MOISTURE_RAW_DRY: u16 = 3500;
 const MOISTURE_RAW_WET: u16 = 1500;
 
+/// 电池分压比：BAT+ → 100k → GPIO39 → 100k → GND，故读数 ×2。
+const BATTERY_DIVIDER: f32 = 2.0;
+/// 低于此电压视为未接线（悬空脚噪声兜底）。
+const BATTERY_NOT_WIRED_V: f32 = 1.0;
+
 // ---------------------------------------------------------------------------
 // 共享状态快照（主循环写，网页/天气线程读）
 // ---------------------------------------------------------------------------
@@ -66,6 +73,10 @@ pub struct Snapshot {
     pub weather_desc: String,
     pub temp_c: Option<f32>,
     pub rain_mm: Option<f32>,
+    /// 电池电压（V），未接线为 None
+    pub battery_v: Option<f32>,
+    /// 电池电量百分比（按 3.0~4.2V 锂电曲线估算）
+    pub battery_pct: Option<u8>,
 }
 
 // ---------------------------------------------------------------------------
@@ -93,7 +104,7 @@ impl Clock for StdClock {
 // ---------------------------------------------------------------------------
 
 struct IdfSoil {
-    channel: AdcChannelDriver<'static, esp_idf_svc::hal::gpio::Gpio34, Arc<AdcDriver<'static, ADC1>>>,
+    channel: AdcChannelDriver<'static, esp_idf_svc::hal::gpio::Gpio33, Arc<AdcDriver<'static, ADC1>>>,
 }
 
 impl SoilMoistureSensor for IdfSoil {
@@ -119,6 +130,28 @@ impl WaterLevelSensor for IdfWater {
 
 struct IdfPump {
     pin: PinDriver<'static, Gpio26, InputOutput>,
+}
+
+/// 电池电压监测：GPIO39（VN），BAT+ 经 100k/100k 分压。
+struct IdfBattery {
+    channel: AdcChannelDriver<'static, esp_idf_svc::hal::gpio::Gpio39, Arc<AdcDriver<'static, ADC1>>>,
+}
+
+impl IdfBattery {
+    /// 返回 (电池电压 V, 电量百分比)。未接线（悬空/短路）返回 None。
+    fn read(&mut self) -> Option<(f32, u8)> {
+        // 多次采样取均值，滤掉开关噪声
+        let mut sum_mv: u32 = 0;
+        for _ in 0..8 {
+            sum_mv += self.channel.read().ok()? as u32;
+        }
+        let v = sum_mv as f32 / 8.0 / 1000.0 * BATTERY_DIVIDER;
+        if v < BATTERY_NOT_WIRED_V {
+            return None; // 分压没接，悬空脚
+        }
+        let pct = ((v - 3.0) / (4.2 - 3.0) * 100.0).clamp(0.0, 100.0) as u8;
+        Some((v, pct))
+    }
 }
 
 impl Pump for IdfPump {
@@ -192,15 +225,27 @@ fn console_task(state: Arc<Mutex<Snapshot>>) {
                         }
                     } else if cmd == "status" {
                         let s = state.lock().unwrap();
+                        let bat = match (s.battery_v, s.battery_pct) {
+                            (Some(v), Some(p)) => format!("{v:.2}V/{p}%"),
+                            _ => "n/a".to_string(),
+                        };
                         println!(
-                            "[console] v{VERSION} wifi={} ip={} city={} weather={} moisture={:.2} state={} count={}/{} uptime={}s",
+                            "[console] v{VERSION} wifi={} ip={} city={} weather={} moisture={:.2} state={} count={}/{} battery={} uptime={}s",
                             s.wifi_ok, s.ip, s.city, s.weather_desc, s.moisture,
-                            s.state, s.daily_count, s.daily_limit, s.uptime_s
+                            s.state, s.daily_count, s.daily_limit, bat, s.uptime_s
                         );
+                    } else if let Some(url) = cmd.strip_prefix("fetch ") {
+                        match weather::fetch_url(url.trim()) {
+                            Ok((code, body)) => println!(
+                                "[console] fetch -> HTTP {} body: {}",
+                                code, &body.chars().take(200).collect::<String>()
+                            ),
+                            Err(e) => println!("[console] fetch failed: {e:#}"),
+                        }
                     } else if cmd == "reboot" {
                         unsafe { esp_idf_svc::sys::esp_restart() };
                     } else {
-                        println!("[console] unknown command (try: ota <url> | status | reboot)");
+                        println!("[console] unknown command (try: ota <url> | fetch <url> | status | reboot)");
                     }
                 } else {
                     line.push(byte[0]);
@@ -239,7 +284,7 @@ fn main() -> Result<()> {
         calibration: Calibration::None,
     };
     let soil = IdfSoil {
-        channel: AdcChannelDriver::new(adc, peripherals.pins.gpio34, &chan_cfg)?,
+        channel: AdcChannelDriver::new(adc.clone(), peripherals.pins.gpio33, &chan_cfg)?,
     };
     let water = IdfWater {
         pin: {
@@ -251,6 +296,16 @@ fn main() -> Result<()> {
     let pump = IdfPump {
         pin: PinDriver::input_output(peripherals.pins.gpio26)?,
     };
+    let mut battery = IdfBattery {
+        channel: AdcChannelDriver::new(adc, peripherals.pins.gpio39, &chan_cfg)?,
+    };
+    println!(
+        "[boot] battery monitor on GPIO39: {}",
+        match battery.read() {
+            Some((v, pct)) => format!("{v:.2}V ({pct}%)"),
+            None => "not wired".to_string(),
+        }
+    );
 
     // —— OLED（可选）——
     let i2c = I2cDriver::new(
@@ -359,10 +414,13 @@ fn main() -> Result<()> {
     }
 
     // —— 设备网页 ——
+    // 必须在 if 外声明持有：EspHttpServer 被 drop 时会停止 httpd
+    // （此前声明在 if 块内，出了块服务就被销毁，网页从未真正监听）
+    let mut _web_server = None;
     if wifi_ok {
         let ota_busy = Arc::new(Mutex::new(false));
-        let _server = web::start(state.clone(), ota_busy).context("start web server")?;
-        println!("[web] status page on http://{}/", state.lock().unwrap().ip);
+        _web_server = Some(web::start(state.clone(), ota_busy).context("start web server")?);
+        println!("[web] status page on http://{}:8080/", state.lock().unwrap().ip);
     }
 
     // —— 串口控制台（本地运维通道，不依赖局域网路由）——
@@ -421,6 +479,13 @@ fn main() -> Result<()> {
                 s.daily_count = controller.daily_count();
                 s.daily_limit = daily_limit;
                 s.uptime_s = t;
+                if let Some((v, pct)) = battery.read() {
+                    s.battery_v = Some(v);
+                    s.battery_pct = Some(pct);
+                } else {
+                    s.battery_v = None;
+                    s.battery_pct = None;
+                }
             }
             if let Some(d) = oled.as_mut() {
                 display::draw(

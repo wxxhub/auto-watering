@@ -12,6 +12,29 @@ pub struct Location {
     pub city: String,
 }
 
+/// 调试用：GET 任意 http(s) URL，返回 (状态码, 前 2KB 正文)。供串口控制台自测。
+pub fn fetch_url(url: &str) -> Result<(u16, String)> {
+    let mut client = HttpClient::wrap(EspHttpConnection::new(&HttpCliConfig {
+        crt_bundle_attach: Some(esp_idf_svc::sys::esp_crt_bundle_attach),
+        buffer_size: Some(4096),
+        buffer_size_tx: Some(1024),
+        ..Default::default()
+    })?);
+    let request = client.request(Method::Get, url, &[])?;
+    let mut response = request.submit()?;
+    let status = response.status();
+    let mut body = Vec::new();
+    let mut buf = [0u8; 512];
+    loop {
+        let n = response.read(&mut buf)?;
+        if n == 0 || body.len() > 2048 {
+            break;
+        }
+        body.extend_from_slice(&buf[..n]);
+    }
+    Ok((status, String::from_utf8_lossy(&body).to_string()))
+}
+
 /// IP 地理定位（免 key，城市级精度）。开机联网后调用一次，
 /// 拿到经纬度供天气查询使用，搬家自动跟随。
 pub fn locate() -> Result<Location> {

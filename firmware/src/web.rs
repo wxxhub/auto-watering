@@ -11,7 +11,12 @@ use esp_idf_svc::http::server::{Configuration as HttpdConfig, EspHttpServer};
 use crate::Snapshot;
 
 pub fn start(state: Arc<Mutex<Snapshot>>, ota_busy: Arc<Mutex<bool>>) -> Result<EspHttpServer<'static>> {
-    let mut server = EspHttpServer::new(&HttpdConfig { stack_size: 10240, ..Default::default() })?;
+    // 端口 8080：本局域网存在 80 端口劫持（疑似路由器透明代理），80 不可达
+    let mut server = EspHttpServer::new(&HttpdConfig {
+        http_port: 8080,
+        stack_size: 10240,
+        ..Default::default()
+    })?;
 
     // 状态主页
     let s = state.clone();
@@ -94,6 +99,10 @@ fn render_json(s: &Snapshot) -> String {
             "temp_c": s.temp_c,
             "rain_mm": s.rain_mm,
         },
+        "battery": {
+            "voltage": s.battery_v,
+            "percent": s.battery_pct,
+        },
     })
     .to_string()
 }
@@ -113,6 +122,10 @@ fn render_page(s: &Snapshot) -> String {
     } else {
         "—".to_string()
     };
+    let battery = match (s.battery_v, s.battery_pct) {
+        (Some(v), Some(p)) => format!("{:.2}V · {}%", v, p),
+        _ => "未接线".to_string(),
+    };
     format!(
         r#"<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -130,6 +143,7 @@ button{{width:100%;padding:10px;border:0;border-radius:8px;background:#34c759;co
 <div class="r"><span>水箱水位</span><b>{level}</b></div>
 <div class="r"><span>今日浇水</span><b>{}/{}</b></div>
 <div class="r"><span>天气</span><b>{weather}</b></div>
+<div class="r"><span>电池</span><b>{battery}</b></div>
 <div class="r"><span>运行时长</span><b>{} 分钟</b></div>
 <div class="r"><span>固件版本</span><b>{}</b></div>
 <div class="m">IP {} · 每 5 秒自动刷新 · 数据接口 /api/status</div>
