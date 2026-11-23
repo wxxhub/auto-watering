@@ -1,0 +1,5 @@
+# auto-watering
+
+ESP32 自动浇花系统（Rust + esp-idf-svc）。
+
+初始化提交，完整代码随后推送。
