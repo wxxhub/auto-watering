@@ -1,0 +1,78 @@
+# 自动浇花系统（ESP32 + Rust）
+
+当前固件版本 **v0.4.4**。
+
+分层架构，workspace 含两个 crate：
+
+- **core**（`watering-core`）：纯控制逻辑，零硬件依赖。通过 trait 抽象时钟、湿度、
+  水位、泵与持久化存储，实现湿度阈值、最小浇水间隔、单次最长浇水、分段浇水（渗透
+  等待少量多次）、每日次数上限、低水位保护、断电恢复不补浇。单元测试直接在 host 上
+  跑：`cargo test -p watering-core`。
+- **firmware**（`watering-firmware`）：基于 **esp-idf-svc 0.51**（std），为 ESP32
+  实现 core 的各 trait，并叠加联网、网页、OTA、天气、电池监测、水泵手动控制功能。
+
+## 功能
+
+- WiFi 联网：SSID/密码编译期注入，未设置则纯串口模式
+- 设备状态网页 `http://<设备IP>:8080/`，每 5s 自动刷新
+- JSON API：`GET /api/status`（湿度/水位/泵状态/今日次数/IP/天气/电池/手动模式）
+- 水泵手动控制：网页按钮 / `GET /pump?cmd=on|off|auto`（低水位拒绝手动开，409）
+- OTA 双槽升级（ota_0/ota_1 各 1.9M），新镜像启动失败自动回滚旧版本；网页进度条实时显示
+- IP 自动定位城市（免配置免 key）+ Open-Meteo 天气（免 key）
+- 串口控制台：`ota <url>` / `status` / `pump on|off|auto` / `reboot` / `fetch <url>`
+- 电池电压监测：GPIO39 分压采样，按 3.0–4.2V 锂电曲线估算电量百分比
+- 深度睡眠省电（代码内置开关，常开模式关闭）
+
+## 硬件接线（38pin DevKitC）
+
+| 外设 | 接线 | 说明 |
+| --- | --- | --- |
+| 土壤湿度传感器 | AOUT → **D33**（ADC1_CH5） | 12 位 ADC，11dB 衰减 |
+| 水位开关（浮子） | → **D25** | 内部上拉；高=有水，低=缺水 |
+| 继电器模块 | IN → **D26** | 高电平吸合，上电默认关 |
+| OLED（SSD1306） | SDA → **D21**，SCL → **D22** | I2C 0x3C；不接屏自动降级为纯串口 |
+| 电池电压采样 | BAT+ → 100kΩ → **VN 脚（GPIO39）** → 100kΩ → GND | 读数×2 即电池电压；未接线显示为空 |
+| 水泵 | 继电器 **COM** 接 5V、**NO** 接泵正极、泵负极接 GND | 水泵电流走继电器，不进开发板 |
+| 供电 | UPS 板（YB-UPS 类，软包锂电，Type-C 充电）OUT 5V → ESP32 **VIN** | 停电时由锂电池续供 |
+
+> ⚠️ 模拟传感器只能接 **ADC1** 引脚（D32–D39）。**D2/D4/D12/D13/D14/D15
+> 等 ADC2 引脚在 WiFi 开启时 ADC 不可用**，别把土壤/电池等模拟量接上去。
+> 本项目 D25/D26 仅作数字 IO，不受此限制。
+
+## 构建
+
+```sh
+# 1) Rust ESP 工具链（Xtensa fork）
+cargo install espup espflash
+espup install --targets esp32
+source ~/export-esp.sh                 # 每个新 shell 都要 source
+
+# 2) 中国镜像（首次构建需下载 ESP-IDF SDK 时必需）
+export ESP_IDF_REPOSITORY=https://gitee.com/espressif/esp-idf.git
+export IDF_MIRROR_PREFIX_MAP="https://github.com,https://dl.espressif.com/github_assets"
+export PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+
+# 3) 编译固件（WiFi 凭据编译期注入，2.4G；不设置则纯串口模式，WiFi 栈会被裁掉！）
+cd firmware
+WIFI_SSID=你的WiFi WIFI_PASS=密码 cargo build --release
+```
+
+烧录/升级三选一：
+
+- USB：`cargo run --release`（runner 已配 `espflash flash --monitor`）
+- 网页 OTA：`espflash save-image --chip esp32 <ELF绝对路径> <bin绝对路径>` 生成镜像
+  （注意必须用绝对路径，相对路径会静默失败），放到局域网 HTTP 服务器，在设备网页
+  OTA 卡片填 URL 点「下载并升级」，进度条实时显示，完成后自动重启
+- 串口 OTA：monitor 中输入 `ota http://<主机>/xxx.bin`
+
+## 校准
+
+`firmware/src/main.rs` 中两个常量是占位默认值，需按实际传感器实测调整：
+
+```rust
+const MOISTURE_RAW_DRY: u16 = 3500;   // 探头完全干燥时的 ADC 原始值
+const MOISTURE_RAW_WET: u16 = 1500;   // 探头完全浸水时的 ADC 原始值
+```
+
+浇水策略（湿度阈值 0.50、最小间隔 1h、单次最长 30s、渗透等待 3min、每日上限 5 次）
+在 `core/src/lib.rs` 的 `WateringConfig` 中调整，改完在 host 上 `cargo test` 验证。
