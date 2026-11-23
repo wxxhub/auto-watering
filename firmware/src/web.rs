@@ -192,7 +192,7 @@ button{{width:100%;padding:10px;border:0;border-radius:8px;background:#34c759;co
 <div class="m">手动开 = 无视湿度立即浇水（缺水时拒绝）；恢复自动 = 回到状态机控制</div></div>
 <div class="c"><div class="m">固件升级（OTA）</div>
 <input id="u" placeholder="http://192.168.x.x:8000/watering-firmware.bin">
-<button onclick="fetch('/update?url='+encodeURIComponent(document.getElementById('u').value)).then(r=>r.text()).then(t=>alert(t))">下载并升级</button>
+<button onclick="fetch('/update?url='+document.getElementById('u').value).then(r=>r.text()).then(t=>alert(t))">下载并升级</button>
 <div class="m">升级完成后设备自动重启，失败自动回滚旧版本</div></div>
 <script>function pump(c){{fetch('/pump?cmd='+c).then(r=>r.status==200?r.text():r.text()).then(t=>{{alert(t);location.reload()}})}}</script>
 </body></html>"#,
