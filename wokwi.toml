@@ -1,0 +1,6 @@
+[wokwi]
+version = 1
+# Rust 项目：firmware 直接指向 ELF（Wokwi 会自行解析并加载 bootloader/分区表）
+# 路径相对于本文件（仓库根目录）。先在 firmware/ 下 cargo build --release 生成。
+firmware = "target/xtensa-esp32-none-elf/release/watering-firmware"
+elf = "target/xtensa-esp32-none-elf/release/watering-firmware"

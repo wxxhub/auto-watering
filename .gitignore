@@ -1,0 +1,18 @@
+# Rust 构建产物
+/target
+firmware/target
+
+# esp-idf-sys 自动下载的工具链与 esp-idf（体积巨大，可重新获取）
+/.embuild
+
+# ESP-IDF 生成文件
+firmware/sdkconfig
+sdkconfig
+
+# IDE
+.vscode/
+.idea/
+
+# macOS
+.DS_Store
+ota/*.bin

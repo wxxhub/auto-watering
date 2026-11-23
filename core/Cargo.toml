@@ -1,0 +1,24 @@
+[package]
+name = "watering-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure control logic for the auto-watering system (no hardware dependency)"
+
+[lib]
+name = "watering_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "watering-sim"
+path = "src/main.rs"
+
+[features]
+# 默认（host）：启用 std 与仿真 mock；固件侧用 default-features = false 保持 no_std
+default = ["std", "sim"]
+std = []
+sim = ["std"]
+
+[dependencies]
+
+[dev-dependencies]

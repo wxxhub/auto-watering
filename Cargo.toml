@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["core", "firmware"]
+
+# 固件 crate 仅在指定 target 下编译；默认构建/test 只跑 host 上的 core
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = true
