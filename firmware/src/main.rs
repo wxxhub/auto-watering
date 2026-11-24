@@ -37,11 +37,13 @@ use esp_idf_svc::hal::adc::attenuation::adc_atten_t_ADC_ATTEN_DB_11;
 use esp_idf_svc::hal::adc::oneshot::config::{AdcChannelConfig, Calibration};
 use esp_idf_svc::hal::adc::oneshot::{AdcChannelDriver, AdcDriver};
 use esp_idf_svc::hal::adc::{Resolution, ADC1};
+use esp_idf_svc::hal::delay::BLOCK;
 use esp_idf_svc::hal::gpio::{Gpio25, Gpio26, Input, InputOutput, PinDriver, Pull};
 use esp_idf_svc::hal::i2c::{I2cConfig, I2cDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::prelude::*;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs};
+use esp_idf_svc::wifi::{BlockingWifi, EspWifi};
 
 use watering_core::{
     Clock, Controller, NonVolatileStorage, PersistedState, Pump, SoilMoistureSensor, WaterLevel,
@@ -411,12 +413,19 @@ fn main() -> Result<()> {
     );
 
     // —— OLED（可选）——
-    let i2c = I2cDriver::new(
+    let mut i2c = I2cDriver::new(
         peripherals.i2c0,
         peripherals.pins.gpio21,
         peripherals.pins.gpio22,
         &I2cConfig::new().baudrate(400.kHz().into()),
     )?;
+    // I2C 总线扫描（地址探测：START+地址+STOP）。现场诊断接线/地址问题：
+    // 正常应打出 "[i2c] device found at 0x3C"；一行都不打 = 总线上没认到任何设备。
+    for addr in 1u8..=0x7E {
+        if i2c.write(addr, &[], BLOCK).is_ok() {
+            println!("[i2c] device found at 0x{addr:02X}");
+        }
+    }
     let mut oled = display::init(i2c);
     println!(
         "[boot] OLED {}",
@@ -429,6 +438,8 @@ fn main() -> Result<()> {
         ..Default::default()
     }));
     let mut wifi_ok = false;
+    let mut wifi_handle: Option<BlockingWifi<EspWifi<'static>>> = None;
+    let mut last_reconnect = Instant::now();
     if let (Some(ssid), Some(pass)) = (WIFI_SSID, WIFI_PASS) {
         // NVS 分区由 main 统一 take 后传入（分区是单例，wifi.rs 里不可再 take）
         match wifi::connect(peripherals.modem, ssid, pass, nvs_partition.clone()) {
@@ -442,7 +453,7 @@ fn main() -> Result<()> {
                     s.wifi_ok = true;
                 }
                 wifi_ok = true;
-                keep_alive(w);
+                wifi_handle = Some(w);
                 // 关闭 WiFi 省电模式：保证网页/OTA 响应及时（醒着窗口内功耗不敏感）
                 unsafe {
                     esp_idf_svc::sys::esp_wifi_set_ps(
@@ -615,6 +626,9 @@ fn main() -> Result<()> {
                 }
             }
             if let Some(d) = oled.as_mut() {
+                let rssi = wifi_handle
+                    .as_ref()
+                    .and_then(|w| w.wifi().get_rssi().ok());
                 display::draw(
                     d,
                     controller.last_moisture(),
@@ -622,9 +636,27 @@ fn main() -> Result<()> {
                     controller.state() == watering_core::WateringState::Watering,
                     controller.daily_count(),
                     daily_limit,
+                    rssi,
+                    DEEP_SLEEP_ENABLED,
                 );
             }
             last_status = t;
+        }
+        // WiFi 断线自动重连：信号弱掉线后，拿回信号好的地方能自动恢复
+        if let Some(w) = wifi_handle.as_mut() {
+            if !w.is_connected().unwrap_or(false)
+                && last_reconnect.elapsed() >= Duration::from_secs(15)
+            {
+                println!("[wifi] disconnected, reconnecting...");
+                match w.connect() {
+                    Ok(()) => {
+                        w.wait_netif_up().ok();
+                        println!("[wifi] reconnected");
+                    }
+                    Err(e) => println!("[wifi] reconnect failed: {e:?}"),
+                }
+                last_reconnect = Instant::now();
+            }
         }
         // 窗口结束：未在浇水就准备入睡；泵正在浇则推迟到本轮浇完；
         // 手动模式下不睡（网页正在被人为操控，睡过去就失联了）；
