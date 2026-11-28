@@ -24,7 +24,7 @@
 
 ## 硬件接线（30pin DOIT ESP32 DevKit V1）
 
-> 底板 v2.6（补光灯、扩展口、充放电板、USB 水泵 + 备份继电器、外壳按钮）的完整接线与装配见 [docs/hardware_v2.md](docs/hardware_v2.md)；防水外壳见 [enclosure/](enclosure/README.md)。下表为核心外设的 GPIO 分配。
+> 底板 v2.7（补光灯、扩展口、充放电板、USB 水泵 + 备份继电器、外壳按钮）的完整接线与装配见 [docs/hardware_v2.md](docs/hardware_v2.md)；防水外壳见 [enclosure/](enclosure/README.md)。下表为核心外设的 GPIO 分配。
 
 | 外设 | 接线 | 说明 |
 | --- | --- | --- |

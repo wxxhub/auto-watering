@@ -30,11 +30,11 @@
     J9: { x: 91, y: 26, vertical: true },      // 光照传感器 I2C
     // 底部板边（左→右）：5V 输入 | 水泵快拆 | 补光灯 USB | 继电器触点。避开 ESP32 USB 插线区 x≈18–30
     J5: { x: 37, y: 7.5 }, J13: { x: 50, y: 5.6, rot: 0 }, J8: { x: 68, y: 5.6, rot: 0 }, J7: { x: 84, y: 7.5 },
-    C2: { x: 40, y: 18 },
+    C2: { x: 40, y: 18 }, C3: { x: 40, y: 21.5 }, C4: { x: 40, y: 25 },
     D2: { x: 56, y: 15 }, D1: { x: 56, y: 19 }, R6: { x: 56, y: 23.5 }, R7: { x: 56, y: 27.5 },
-    Q1: { x: 88, y: 18, rot: 90 },
+    Q1: { x: 78, y: 15, rot: 0 },
     // 水泵 MOS（Q2）及栅极电阻，电阻竖放
-    Q2: { x: 76.5, y: 21, rot: 90 }, R8: { x: 48, y: 24.25, vertical: true }, R9: { x: 45, y: 24.25, vertical: true },
+    Q2: { x: 63, y: 16.5, rot: 0 }, R8: { x: 48, y: 23, vertical: true }, R9: { x: 45, y: 23, vertical: true },
     // 左下：充放电板开关键 + 引线插座（靠近背面的充放电板）
     SW1: { x: 7.5, y: 22 }, J11: { x: 7.5, y: 12, vertical: true }, J12: { x: 7.5, y: 30 },
   };
@@ -114,7 +114,7 @@
     const des = c.getState_Designator();
     const ps = (await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(c.getState_PrimitiveId())) || [];
     const xs = ps.map((q) => q.getState_X() / MM), ys = ps.map((q) => q.getState_Y() / MM);
-    const e = /^Q/.test(des) ? 5 : /^J(8|13)$/.test(des) ? 7 : des === 'C2' ? 3.4 : 1.8;   // 本体近似 = 焊盘包围盒外扩
+    const e = /^Q/.test(des) ? 1.5 : /^J(8|13)$/.test(des) ? 7 : /^[RC]/.test(des) ? 1.0 : 1.8;   // 本体近似 = 焊盘包围盒外扩
     bodies.push([Math.min(...xs) - e, Math.min(...ys) - e, Math.max(...xs) + e, Math.max(...ys) + e, des]);
   }
   log.relayClearance = relayHoles.map(([x, y]) => {
@@ -162,7 +162,7 @@
   await txt(7.5, 32.4, 'EXT KEY', 0.8);
   await txt(46.8, 55.5, 'R3 R4 R5 OPTIONAL', 0.8, 5, 90);
   await txt(23.7, 70.5, 'ANTENNA ^', 1.0); await txt(23.7, 28.5, 'ESP32 DOIT V1  USB v', 1.0);
-  await txt(26, 3.0, 'AUTO WATERING v2.6', 1.2);
+  await txt(26, 3.0, 'AUTO WATERING v2.7-SMT', 1.2);
   await txt(7.5, 26.2, 'UPS PWR', 0.9); await txt(7.5, 16.0, 'UPS KEY', 0.8);
   // 底面说明（镜像文字）
   for (const [x, y, t] of [[31, 34, 'YD-UPS-IP5306 HERE'], [31, 31.5, 'M3 STANDOFF 12mm'], [31, 4.5, 'TYPE-C THIS EDGE'], [75.2, 48.5, 'RELAY MODULE'], [75.2, 46, '(BACKUP)']]) {

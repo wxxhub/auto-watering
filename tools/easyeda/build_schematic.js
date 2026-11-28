@@ -1,5 +1,5 @@
 // 在嘉立创EDA专业版网页编辑器中运行（当前标签页需为目标原理图页）。
-// 依据 pcb_netlist.json v2.6 自动放置器件、给每个用到的引脚拉一段带网络名的导线、
+// 依据 pcb_netlist.json v2.7（嘉立创基础库 SMT 版） 自动放置器件、给每个用到的引脚拉一段带网络名的导线、
 // 未用引脚打“非连接”标记，并标注 ESP32 引脚功能。重复运行会先清空本页。
 (async () => {
   const eda = window._EXTAPI_ROOT_;
@@ -26,20 +26,22 @@
     { des: 'J6', q: 'PZ254V-11-02P', lcsc: 'C492401', x: 820, y: 200, title: '电池采样 BAT+/GND', nets: { 1: 'BAT_IN', 2: 'GND' } },
     { des: 'J5', q: 'KF301-5.0-2P', lcsc: 'C474881', x: 1080, y: 640, title: '5V 输入（UPS OUT）', nets: { 1: '+5V', 2: 'GND' } },
     { des: 'J7', q: 'KF301-5.0-2P', lcsc: 'C474881', x: 1080, y: 540, title: '【备份】继电器触点 COM(GND)/NO', nets: { 1: 'GND', 2: 'PUMP_N' } },
-    { des: 'C2', q: 'RYHT25V220UF6*11', lcsc: 'C48970585', x: 1080, y: 430, title: '5V 储能', nets: { 1: '+5V', 2: 'GND' } },
-    { des: 'R1', q: 'MFR0W4F1003A50', lcsc: 'C58597', x: 1060, y: 300, title: '电池分压 100k+100k', nets: { 1: 'BAT_IN', 2: 'BAT_SENSE' } },
-    { des: 'R2', q: 'MFR0W4F1003A50', lcsc: 'C58597', x: 1060, y: 200, nets: { 1: 'BAT_SENSE', 2: 'GND' } },
-    { des: 'C1', q: 'C323C104K5R5TA7301', lcsc: 'C183565', x: 1060, y: 100, nets: { 1: 'BAT_SENSE', 2: 'GND' } },
+    { des: 'C2', q: 'CL21A226MAQNNNE', lcsc: 'C45783', x: 1080, y: 460, title: '5V 储能 22uF x3', nets: { 1: '+5V', 2: 'GND' } },
+    { des: 'C3', q: 'CL21A226MAQNNNE', lcsc: 'C45783', x: 1080, y: 410, nets: { 1: '+5V', 2: 'GND' } },
+    { des: 'C4', q: 'CL21A226MAQNNNE', lcsc: 'C45783', x: 1080, y: 360, nets: { 1: '+5V', 2: 'GND' } },
+    { des: 'R1', q: '0805W8F1003T5E', lcsc: 'C149504', x: 1060, y: 300, title: '电池分压 100k+100k', nets: { 1: 'BAT_IN', 2: 'BAT_SENSE' } },
+    { des: 'R2', q: '0805W8F1003T5E', lcsc: 'C149504', x: 1060, y: 200, nets: { 1: 'BAT_SENSE', 2: 'GND' } },
+    { des: 'C1', q: 'CC0805KRX7R9BB104', lcsc: 'C49678', x: 1060, y: 100, nets: { 1: 'BAT_SENSE', 2: 'GND' } },
     // 备用焊位：不进 BOM（addIntoBom=false），默认不焊
-    { des: 'R3', q: 'MFR0W4F1002A50', lcsc: 'C57436', x: 250, y: 720, bom: false, title: '【备用·默认不焊】水位上拉 10k', nets: { 1: 'WATER_LEVEL', 2: '+3V3' } },
-    { des: 'R4', q: 'MFR0W4F4701A50', lcsc: 'C57204', x: 250, y: 650, bom: false, title: '【备用·默认不焊】SCL 上拉 4.7k', nets: { 1: 'I2C_SCL', 2: '+3V3' } },
-    { des: 'R5', q: 'MFR0W4F4701A50', lcsc: 'C57204', x: 250, y: 580, bom: false, title: '【备用·默认不焊】SDA 上拉 4.7k', nets: { 1: 'I2C_SDA', 2: '+3V3' } },
+    { des: 'R3', q: '0805W8F1002T5E_C17414', lcsc: 'C17414', x: 250, y: 720, bom: false, title: '【备用·默认不焊】水位上拉 10k', nets: { 1: 'WATER_LEVEL', 2: '+3V3' } },
+    { des: 'R4', q: '0805W8F4701T5E', lcsc: 'C17673', x: 250, y: 650, bom: false, title: '【备用·默认不焊】SCL 上拉 4.7k', nets: { 1: 'I2C_SCL', 2: '+3V3' } },
+    { des: 'R5', q: '0805W8F4701T5E', lcsc: 'C17673', x: 250, y: 580, bom: false, title: '【备用·默认不焊】SDA 上拉 4.7k', nets: { 1: 'I2C_SDA', 2: '+3V3' } },
     // ---- v2.2 补光灯（USB-A 母座 + 低边 MOS）----
     { des: 'J8', q: 'USB-A-F', lcsc: 'C2904892', x: 450, y: 600, title: '补光灯 USB-A（5V ≤1A）', nets: { 1: '+5V', 2: 'USB_DCP', 3: 'USB_DCP', 4: 'LAMP_N' } },
-    { des: 'Q1', q: 'IRLZ44NPBF', lcsc: 'C38774', x: 650, y: 720, title: '补光灯开关 MOS', nets: { 1: 'LAMP_GATE', 2: 'LAMP_N', 3: 'GND' } },
-    { des: 'R6', q: 'MFR0W4F1000A50', lcsc: 'C57438', x: 450, y: 760, title: 'IO27 PWM → 栅极 100Ω', nets: { 1: 'LAMP_PWM', 2: 'LAMP_GATE' } },
-    { des: 'R7', q: 'MFR0W4F1003A50', lcsc: 'C58597', x: 450, y: 690, title: '栅极下拉 100k（上电灯灭）', nets: { 1: 'LAMP_GATE', 2: 'GND' } },
-    { des: 'D1', q: '1N5819散装0658', lcsc: 'C2906380', x: 650, y: 600, title: '续流二极管', nets: { 1: '+5V', 2: 'LAMP_N' } },
+    { des: 'Q1', q: 'AO3400A_C20917', lcsc: 'C20917', x: 650, y: 720, title: '补光灯开关 MOS (AO3400A)', nets: { 1: 'LAMP_GATE', 2: 'GND', 3: 'LAMP_N' } },
+    { des: 'R6', q: '0805W8F1000T5E', lcsc: 'C17408', x: 450, y: 760, title: 'IO27 PWM → 栅极 100Ω', nets: { 1: 'LAMP_PWM', 2: 'LAMP_GATE' } },
+    { des: 'R7', q: '0805W8F1003T5E', lcsc: 'C149504', x: 450, y: 690, title: '栅极下拉 100k（上电灯灭）', nets: { 1: 'LAMP_GATE', 2: 'GND' } },
+    { des: 'D1', q: 'SS34_C8678', lcsc: 'C8678', x: 650, y: 600, title: '续流二极管 SS34', nets: { 1: '+5V', 2: 'LAMP_N' } },
     { des: 'J9', q: 'PZ254V-11-04P', lcsc: 'C2691448', x: 650, y: 530, title: '光照 BH1750 GND/3V3/SCL/SDA', nets: { 1: 'GND', 2: '+3V3', 3: 'I2C_SCL', 4: 'I2C_SDA' } },
     // ---- v2.2 扩展口 2x12 ----
     { des: 'J10', q: 'PZ254V-12-24P', lcsc: 'C492429', x: 450, y: 160, title: '扩展口 2x12（全部空闲 GPIO）', nets: {
@@ -47,16 +49,16 @@
       9: 'EXP_IO16', 10: 'EXP_IO17', 11: 'EXP_IO32', 12: 'EXP_IO36', 13: 'EXP_IO34', 14: 'EXP_IO35', 15: 'EXP_IO4', 16: 'EXP_IO5',
       17: 'EXP_IO18', 18: 'EXP_IO19', 19: 'EXP_IO23', 20: 'EXP_IO13', 21: 'EXP_IO14', 22: 'EXP_IO15', 23: 'EXP_IO2', 24: 'EXP_IO12' } },
     // ---- v2.3 充放电板开关键（经 J11 接 YD-UPS KEY/GND）----
-    { des: 'SW1', q: '直插轻触开关 6*6*9.5', lcsc: 'C22546', x: 900, y: 760, title: 'UPS 开关键（对角脚 1/3）', nets: { 1: 'UPS_KEY', 3: 'GND' } },
+    { des: 'SW1', q: 'TS-1187A-B-A-B', lcsc: 'C318884', x: 900, y: 760, title: 'UPS 开关键（对角脚 1/4）', nets: { 1: 'UPS_KEY', 4: 'GND' } },
     { des: 'J11', q: 'PZ254V-11-02P', lcsc: 'C492401', x: 1100, y: 780, title: 'UPS KEY/GND', nets: { 1: 'UPS_KEY', 2: 'GND' } },
     // ---- v2.4 水泵快拆 + 外壳按钮 ----
     { des: 'J13', q: 'USB-A-F', lcsc: 'C2904892', x: 900, y: 690, title: '水泵 USB-A（快拆）', nets: { 1: '+5V', 2: 'USB_DCP2', 3: 'USB_DCP2', 4: 'PUMP_N' } },
-    { des: 'D2', q: '1N5819散装0658', lcsc: 'C2906380', x: 1100, y: 700, title: '水泵续流', nets: { 1: '+5V', 2: 'PUMP_N' } },
+    { des: 'D2', q: 'SS34_C8678', lcsc: 'C8678', x: 1100, y: 700, title: '水泵续流 SS34', nets: { 1: '+5V', 2: 'PUMP_N' } },
     { des: 'J12', q: 'PZ254V-11-02P', lcsc: 'C492401', x: 1100, y: 820, title: '外壳电源按钮 EXT KEY', nets: { 1: 'UPS_KEY', 2: 'GND' } },
     // ---- v2.6 水泵 MOS 低边开关（继电器触点并联作备份）----
-    { des: 'Q2', q: 'IRLZ44NPBF', lcsc: 'C38774', x: 250, y: 150, title: '水泵开关 MOS', nets: { 1: 'PUMP_GATE', 2: 'PUMP_N', 3: 'GND' } },
-    { des: 'R8', q: 'MFR0W4F1000A50', lcsc: 'C57438', x: 100, y: 220, title: 'IO26 → 栅极 100Ω', nets: { 1: 'PUMP_CTRL', 2: 'PUMP_GATE' } },
-    { des: 'R9', q: 'MFR0W4F1003A50', lcsc: 'C58597', x: 100, y: 80, title: '栅极下拉 100k', nets: { 1: 'PUMP_GATE', 2: 'GND' } },
+    { des: 'Q2', q: 'AO3400A_C20917', lcsc: 'C20917', x: 250, y: 150, title: '水泵开关 MOS (AO3400A)', nets: { 1: 'PUMP_GATE', 2: 'GND', 3: 'PUMP_N' } },
+    { des: 'R8', q: '0805W8F1000T5E', lcsc: 'C17408', x: 100, y: 220, title: 'IO26 → 栅极 100Ω', nets: { 1: 'PUMP_CTRL', 2: 'PUMP_GATE' } },
+    { des: 'R9', q: '0805W8F1003T5E', lcsc: 'C149504', x: 100, y: 80, title: '栅极下拉 100k', nets: { 1: 'PUMP_GATE', 2: 'GND' } },
   ];
 
   const cache = {};

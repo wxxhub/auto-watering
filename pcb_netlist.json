@@ -1,16 +1,16 @@
 {
   "project": "Auto Watering System - Carrier Board",
-  "version": "2.6",
-  "description": "DOIT ESP32 DevKit V1 (30 针) 转接底板。供电来自外置 YB-UPS 板 5V 输出；继电器使用现成模块，板上只留插座。v1.0 网表的问题（缺 3.3V 网络、TP4056 OUT 当 5V 用、水泵绕过过放保护）已在本版修正。 v2.2：新增 USB 补光灯（IO27 PWM + MOS 管低边开关）、BH1750 光照传感器 I2C 口、2x12 扩展排针（引出全部空闲 GPIO）。",
+  "version": "2.7",
+  "description": "DOIT ESP32 DevKit V1 (30 针) 转接底板 v2.7（嘉立创 SMT 代焊优化版）。阻容、二极管、MOS 管、按键全部采用嘉立创基础库贴片件（零换料费）；外形、安装孔、插座位置与 v2.6 完全一致。",
   "notes": [
     "U1 用两条 1x15 排母，两排间距必须用卡尺实测（DOIT 30 针常见 25.4mm，部分山寨板 22.86mm）。",
     "OLED 引脚顺序按 GND-VCC-SCL-SDA，到手的屏若为 VCC-GND-SCL-SDA 必须改板或交叉接线。",
     "继电器模块 IN 由 3.3V GPIO 驱动，需确认所购模块为高电平触发且 3.3V 可触发（固件按高电平吸合编写）。",
-    "R3/R4/R5 为备用焊位（不进 BOM），默认空着；所有电阻电容均为直插，方便手焊。",
     "补光灯与水泵共用 UPS 5V：固件应在水泵运行时暂停补光灯，避免超出 UPS 输出能力。",
     "J8（补光灯）与 J13（水泵）都是 USB-A，丝印分别标 LIGHT / PUMP，注意不要插反。",
     "水泵电流：J5+ → J13 VBUS → USB 水泵 → J13 GND (PUMP_N) → Q2 漏极→源极 → GND；备份继电器触点 COM/NO 与 Q2 并联（J7）。",
-    "继电器备份启用方法：在背面 H1-H4 装继电器模块，J4 接控制、J7 接触点（COM→J7.1，NO→J7.2）；若 Q2 损坏常通需拆除 Q2。"
+    "继电器备份启用方法：在背面 H1-H4 装继电器模块，J4 接控制、J7 接触点（COM→J7.1，NO→J7.2）；若 Q2 损坏常通需拆除 Q2。",
+    "v2.7：所有阻容、二极管、MOS 管、按键均为嘉立创基础库贴片件，适合 SMT 代焊；连接器保持直插保证插拔强度。"
   ],
   "bom": [
     {
@@ -54,54 +54,9 @@
       "description": "【备份】继电器模块触点：1=COM（接 GND），2=NO（接水泵负极 PUMP_N），与 Q2 并联；平时不接"
     },
     {
-      "designator": "C2",
-      "component": "220µF 10V 电解电容",
-      "description": "5V 母线储能，吸收水泵/继电器启动冲击"
-    },
-    {
-      "designator": "R1, R2",
-      "component": "100kΩ 1/4W 金属膜直插 (UniOhm MFR0W4F1003A50, LCSC C58597)",
-      "description": "电池电压 1:2 分压，孔距 10.5mm"
-    },
-    {
-      "designator": "C1",
-      "component": "100nF 50V X7R 直插独石 (LCSC C183565)",
-      "description": "分压点 ADC 滤波，孔距 5.08mm"
-    },
-    {
-      "designator": "R3",
-      "component": "10kΩ 1/4W 直插 (LCSC C57436)",
-      "description": "【备用，默认不焊】水位开关外部上拉到 3V3；线长或误读时焊上"
-    },
-    {
-      "designator": "R4, R5",
-      "component": "4.7kΩ 1/4W 直插 (LCSC C57204)",
-      "description": "【备用，默认不焊】I2C SCL/SDA 上拉；OLED 模块自带上拉时不焊"
-    },
-    {
       "designator": "J8",
       "component": "USB-A 母座 弯插 (USB-AF-DIP-154-HW-S, LCSC C2904892)",
       "description": "补光灯插座：插 5V USB 植物补光灯（建议 ≤1A/5W）。D+/D- 短接（充电口标识），外壳不接地（低边开关，外壳接地会让灯常亮）"
-    },
-    {
-      "designator": "Q1",
-      "component": "IRLZ44NPBF TO-220 (LCSC C38774)",
-      "description": "补光灯低边 N-MOS 开关，3.3V 栅极可驱动，IO27 PWM 调光"
-    },
-    {
-      "designator": "R6",
-      "component": "100Ω 1/4W 直插 (LCSC C57438)",
-      "description": "Q1 栅极电阻"
-    },
-    {
-      "designator": "R7",
-      "component": "100kΩ 1/4W 直插 (LCSC C58597)",
-      "description": "Q1 栅极下拉：上电/复位时保证灯灭"
-    },
-    {
-      "designator": "D1",
-      "component": "1N5819 DO-41 (LCSC C2906380)",
-      "description": "灯负载续流/反压保护（灯带长线或以后接风扇时必需）"
     },
     {
       "designator": "J9",
@@ -114,11 +69,6 @@
       "description": "扩展口：引出全部空闲 GPIO + I2C + 5V/3V3/GND。IO16/IO17 建议给 ESP32-CAM 串口；IO34/35/36 仅输入；IO2/IO12/IO15 为启动脚，上电时勿被外设拉高/拉低"
     },
     {
-      "designator": "SW1",
-      "component": "轻触开关 6x6x9.5 直插 (LCSC C22546)",
-      "description": "充放电板开关键：经 J11 接 YD-UPS 的 KEY/GND（单击开机，快速双击关机）。按对角脚 1/3 接线，与内部配对方式无关"
-    },
-    {
       "designator": "J11",
       "component": "排针 1x2 P2.54 (LCSC C492401)",
       "description": "接 YD-UPS 4 针排针的 KEY / GND"
@@ -129,34 +79,59 @@
       "description": "水泵快拆：插 5V USB 水泵。VBUS 常接 +5V，GND 脚经 Q2（或备份继电器）低边开关；外壳不接地；D+/D- 短接"
     },
     {
-      "designator": "D2",
-      "component": "1N5819 DO-41 (LCSC C2906380)",
-      "description": "水泵续流二极管：K 接 +5V，A 接水泵负极 PUMP_N"
-    },
-    {
       "designator": "J12",
       "component": "排针 1x2 P2.54 (LCSC C492401)",
       "description": "外壳电源按钮（EXT KEY）：与板载 SW1 并联，接防水自复位按钮"
     },
     {
-      "designator": "Q2",
-      "component": "IRLZ44NPBF TO-220 (LCSC C38774)",
-      "description": "水泵低边 N-MOS 开关，IO26 高电平开泵（与原继电器逻辑相同，固件不改）"
-    },
-    {
-      "designator": "R8",
-      "component": "100Ω 1/4W 直插 (LCSC C57438)",
-      "description": "Q2 栅极电阻"
-    },
-    {
-      "designator": "R9",
-      "component": "100kΩ 1/4W 直插 (LCSC C58597)",
-      "description": "Q2 栅极下拉：上电/复位时水泵不转"
-    },
-    {
       "designator": "H1-H4",
       "component": "M3 安装孔（板载）",
       "description": "【备份】继电器模块安装孔，孔距 20x30mm，装在本板背面右半边"
+    },
+    {
+      "designator": "R1, R2, R7, R9",
+      "component": "100kΩ 0805 1% 贴片电阻 (0805W8F1003T5E, LCSC C149504, 基础库)",
+      "description": "R1/R2 电池分压；R7/R9 MOS 管栅极下拉（上电关断）"
+    },
+    {
+      "designator": "R6, R8",
+      "component": "100Ω 0805 1% 贴片电阻 (0805W8F1000T5E, LCSC C17408, 基础库)",
+      "description": "Q1/Q2 栅极限流电阻"
+    },
+    {
+      "designator": "R3",
+      "component": "10kΩ 0805 1% 贴片电阻 (0805W8F1002T5E, LCSC C17414, 基础库)",
+      "description": "【备用·不进BOM】水位开关外部上拉，默认不贴"
+    },
+    {
+      "designator": "R4, R5",
+      "component": "4.7kΩ 0805 1% 贴片电阻 (0805W8F4701T5E, LCSC C17673, 基础库)",
+      "description": "【备用·不进BOM】I2C 上拉，默认不贴"
+    },
+    {
+      "designator": "C1",
+      "component": "100nF 50V X7R 0805 贴片电容 (CC0805KRX7R9BB104, LCSC C49678, 基础库)",
+      "description": "电池分压 ADC 滤波"
+    },
+    {
+      "designator": "C2, C3, C4",
+      "component": "22µF 25V X5R 0805 贴片电容 (CL21A226MAQNNNE, LCSC C45783, 基础库)",
+      "description": "5V 母线储能滤波（3 颗并联 66µF，低 ESR，免电解电容扩展库换料费）"
+    },
+    {
+      "designator": "D1, D2",
+      "component": "SS34 40V 3A SMA 贴片肖特基二极管 (LCSC C8678, 基础库)",
+      "description": "D1 补光灯续流，D2 水泵续流"
+    },
+    {
+      "designator": "Q1, Q2",
+      "component": "AO3400A 30V 5.7A SOT-23 贴片 N-MOS (LCSC C20917, 基础库)",
+      "description": "3.3V 栅极可饱和导通（~35mΩ）；Q1 补光灯 PWM，Q2 水泵开关"
+    },
+    {
+      "designator": "SW1",
+      "component": "TS-1187A-B-A-B 贴片轻触开关 (LCSC C318884, 基础库)",
+      "description": "充放电板开关键（经 J11 接 YD-UPS KEY/GND，对角脚 1/4）"
     }
   ],
   "esp32_pinout_doit_v1_30pin": {
@@ -208,7 +183,9 @@
         "J8:1",
         "D1:1(K)",
         "J13:1(VBUS)",
-        "D2:1(K)"
+        "D2:1(K)",
+        "C3:1",
+        "C4:1"
       ]
     },
     {
@@ -242,14 +219,16 @@
         "J10:3",
         "J10:4",
         "R7:2",
-        "Q1:3(S)",
+        "Q1:2(S)",
         "J9:1",
-        "SW1:3",
+        "SW1:4",
         "J11:2",
         "J12:2",
-        "Q2:3(S)",
+        "Q2:2(S)",
         "R9:2",
-        "J7:1(COM)"
+        "J7:1(COM)",
+        "C3:2",
+        "C4:2"
       ]
     },
     {
@@ -433,7 +412,7 @@
     {
       "name": "LAMP_N",
       "nodes": [
-        "Q1:2(D)",
+        "Q1:3(D)",
         "J8:4",
         "D1:2(A)"
       ]
@@ -480,7 +459,7 @@
       "name": "PUMP_N",
       "nodes": [
         "J13:4(GND)",
-        "Q2:2(D)",
+        "Q2:3(D)",
         "D2:2(A)",
         "J7:2(NO)"
       ]
