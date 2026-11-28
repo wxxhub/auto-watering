@@ -44,6 +44,7 @@ use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::prelude::*;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs};
 use esp_idf_svc::wifi::{BlockingWifi, EspWifi};
+use esp_idf_svc::mqtt::client::{EspMqttClient, MqttClientConfiguration, QoS, Event};
 
 use watering_core::{
     Clock, Controller, NonVolatileStorage, PersistedState, Pump, SoilMoistureSensor, WaterLevel,
@@ -97,6 +98,8 @@ pub struct Snapshot {
     pub battery_pct: Option<u8>,
     /// 水泵处于手动模式（非自动浇花控制）
     pub pump_manual: bool,
+    /// 每次水泵开启时间（秒），用于自动与手动
+    pub pump_duration_s: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -166,7 +169,17 @@ impl IdfBattery {
         if v < BATTERY_NOT_WIRED_V {
             return None; // 分压没接，悬空脚
         }
-        let pct = ((v - 3.0) / (4.2 - 3.0) * 100.0).clamp(0.0, 100.0) as u8;
+        let pct = if v >= 4.2 {
+            100
+        } else if v >= 3.7 {
+            (50.0 + (v - 3.7) / (4.2 - 3.7) * 50.0) as u8
+        } else if v >= 3.3 {
+            (10.0 + (v - 3.3) / (3.7 - 3.3) * 40.0) as u8
+        } else if v > 3.0 {
+            ((v - 3.0) / (3.3 - 3.0) * 10.0) as u8
+        } else {
+            0
+        };
         Some((v, pct))
     }
 }
@@ -375,6 +388,11 @@ fn main() -> Result<()> {
     // 默认 NVS 分区（单例）：浇花计数持久化与 WiFi 驱动共用，先 take 再 clone 分发
     let nvs_partition = EspDefaultNvsPartition::take().context("take default nvs partition")?;
 
+    let pump_dur = {
+        let nvs = esp_idf_svc::nvs::EspNvs::new(nvs_partition.clone(), "watering", true)?;
+        nvs.get_u64("pump_dur").ok().flatten().unwrap_or(30)
+    };
+
     let peripherals = Peripherals::take()?;
 
     // —— 传感器 / 泵 ——
@@ -435,11 +453,14 @@ fn main() -> Result<()> {
     // —— WiFi（凭据未配置则跳过全部联网功能）——
     let state = Arc::new(Mutex::new(Snapshot {
         version: VERSION,
+        pump_duration_s: pump_dur,
         ..Default::default()
     }));
+    let pump_duration_cmd: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
     let mut wifi_ok = false;
     let mut wifi_handle: Option<BlockingWifi<EspWifi<'static>>> = None;
     let mut last_reconnect = Instant::now();
+    let mut _sntp = None; // Keep SNTP alive for the duration of the wake window
     if let (Some(ssid), Some(pass)) = (WIFI_SSID, WIFI_PASS) {
         // NVS 分区由 main 统一 take 后传入（分区是单例，wifi.rs 里不可再 take）
         match wifi::connect(peripherals.modem, ssid, pass, nvs_partition.clone()) {
@@ -483,7 +504,7 @@ fn main() -> Result<()> {
                             }
                             thread::sleep(Duration::from_millis(500));
                         }
-                        keep_alive(sntp); // 保持存活，窗口内后台持续对时
+                        _sntp = Some(sntp); // 保持存活，窗口内后台持续对时
                     }
                     Err(e) => println!("[time] sntp init failed: {e}"),
                 }
@@ -525,10 +546,38 @@ fn main() -> Result<()> {
     if wifi_ok {
         let ota_progress = Arc::new(Mutex::new(web::OtaProgress::default()));
         _web_server = Some(
-            web::start(state.clone(), ota_progress, pump_mode.clone())
+            web::start(state.clone(), ota_progress, pump_mode.clone(), pump_duration_cmd.clone())
                 .context("start web server")?,
         );
         println!("[web] status page on http://{}:8080/", state.lock().unwrap().ip);
+    }
+
+    // —— MQTT (连接到 Hub) ——
+    let mut mqtt_client = None;
+    if wifi_ok {
+        let mqtt_cfg = MqttClientConfiguration {
+            client_id: Some("watering_device"),
+            ..Default::default()
+        };
+        match EspMqttClient::new("mqtt://192.168.31.69:1883", &mqtt_cfg) {
+            Ok((mut client, mut conn)) => {
+                println!("[mqtt] connected to hub (192.168.31.69)");
+                
+                // 上报设备能力
+                let cap_json = r#"{"type": "smart_watering", "capabilities": ["moisture_sensor", "water_pump", "battery_monitor"], "commands": {"pump": ["on", "off", "auto"], "set_pump_duration": "number"}}"#;
+                let _ = client.publish("devices/watering/announce", QoS::AtMostOnce, true, cap_json.as_bytes());
+
+                std::thread::spawn(move || {
+                    while let Ok(event) = conn.next() {
+                        // 在此处理来自 Hub 的命令，例如更新配置或手动控制
+                        // 当前版本仅记录连接状态
+                        println!("[mqtt] recv event: {:?}", event.payload());
+                    }
+                });
+                mqtt_client = Some(client);
+            }
+            Err(e) => println!("[mqtt] failed to connect: {e}"),
+        }
     }
 
     // —— 串口控制台（本地运维通道，不依赖局域网路由）——
@@ -544,12 +593,12 @@ fn main() -> Result<()> {
     // 时钟用 NTP 校准后的绝对时间，存储用 NVS：深度睡眠重启后
     // 每日计数/日界/浇水间隔判断都跨唤醒持续有效。
     let clock = SystemClock;
-    let storage = NvsStorage::new(nvs_partition)?;
+    let storage = NvsStorage::new(nvs_partition.clone())?;
     // 薄荷参数：阈值 0.50（喜湿怕涝），单轮 30s + 渗透等待 3min 少量多次
     let config = WateringConfig {
         moisture_threshold: 0.50,
         min_watering_interval: Duration::from_secs(60 * 60),
-        max_single_water_time: Duration::from_secs(30),
+        max_single_water_time: Duration::from_secs(pump_dur),
         soak_duration: Duration::from_secs(3 * 60),
         daily_watering_limit: 5,
         day_duration: Duration::from_secs(24 * 60 * 60),
@@ -573,10 +622,21 @@ fn main() -> Result<()> {
     // —— 醒着窗口内的控制循环 ------
     let awake_deadline = boot_instant + Duration::from_secs(AWAKE_WINDOW_SECS);
     let mut last_status = u64::MAX;
+    let mut manual_start_time: Option<Instant> = None;
     loop {
+        if let Some(new_dur) = pump_duration_cmd.lock().unwrap().take() {
+            println!("[config] updating pump_duration to {}s", new_dur);
+            controller.config_mut().max_single_water_time = Duration::from_secs(new_dur);
+            state.lock().unwrap().pump_duration_s = new_dur;
+            // Write to NVS
+            let _ = esp_idf_svc::nvs::EspNvs::new(nvs_partition.clone(), "watering", true)
+                .and_then(|n| n.set_u64("pump_dur", new_dur));
+        }
+
         let t = boot_instant.elapsed().as_secs();
         let mode = *pump_mode.lock().unwrap();
         if mode == PumpMode::Auto {
+            manual_start_time = None;
             match controller.update() {
                 watering_core::Action::PumpOn => {
                     println!("[{t:>4}s] PUMP ON  moisture={:.2}", controller.last_moisture())
@@ -589,9 +649,25 @@ fn main() -> Result<()> {
                 watering_core::Action::None => {}
             }
         } else {
-            // 手动模式：跳过自动状态机，直接驱动泵
+            // 手动模式：受每次最大浇水时长限制
             let on = mode == PumpMode::ManualOn;
-            pump_shared.lock().unwrap().set_on(on);
+            if on {
+                if manual_start_time.is_none() {
+                    manual_start_time = Some(Instant::now());
+                }
+                let dur = controller.config_mut().max_single_water_time;
+                if manual_start_time.unwrap().elapsed() >= dur {
+                    *pump_mode.lock().unwrap() = PumpMode::Auto;
+                    pump_shared.lock().unwrap().set_on(false);
+                    manual_start_time = None;
+                    println!("[{t:>4}s] PUMP OFF (manual timeout)", t = t);
+                } else {
+                    pump_shared.lock().unwrap().set_on(true);
+                }
+            } else {
+                manual_start_time = None;
+                pump_shared.lock().unwrap().set_on(false);
+            }
         }
         // 每 2s 打一行状态 + 更新共享快照 + 刷 OLED
         if t / 2 != last_status / 2 {
@@ -624,6 +700,11 @@ fn main() -> Result<()> {
                     s.battery_v = None;
                     s.battery_pct = None;
                 }
+            }
+            // 发布到 MQTT 中枢
+            if let Some(client) = mqtt_client.as_mut() {
+                let json = web::render_json(&state.lock().unwrap());
+                let _ = client.publish("devices/watering/state", QoS::AtMostOnce, false, json.as_bytes());
             }
             if let Some(d) = oled.as_mut() {
                 let rssi = wifi_handle
@@ -683,9 +764,4 @@ fn main() -> Result<()> {
     // 睡着时设备离线（网页/串口不可达）是预期行为：续航换在线
     // esp_deep_sleep 的绑定类型为 `!`（永不返回）
     unsafe { esp_idf_svc::sys::esp_deep_sleep(SLEEP_SECS * 1_000_000) }
-}
-
-/// WiFi 句柄保持存活（drop 即断网），泄漏一点点内存换常连接。
-fn keep_alive<T>(v: T) {
-    std::mem::forget(v);
 }

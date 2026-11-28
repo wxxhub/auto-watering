@@ -29,6 +29,7 @@ pub fn start(
     state: Arc<Mutex<Snapshot>>,
     ota_progress: Arc<Mutex<OtaProgress>>,
     pump_mode: Arc<Mutex<PumpMode>>,
+    pump_duration_cmd: Arc<Mutex<Option<u64>>>,
 ) -> Result<EspHttpServer<'static>> {
     // 端口 8080：本局域网存在 80 端口劫持（疑似路由器透明代理），80 不可达
     let mut server = EspHttpServer::new(&HttpdConfig {
@@ -82,6 +83,20 @@ pub fn start(
         *pm.lock().unwrap() = new_mode;
         println!("[web] pump mode -> {cmd}");
         req.into_ok_response()?.write_all(b"ok").map(|_| ())
+    })?;
+
+    // 配置接口：/config?pump_duration=30
+    let pdc = pump_duration_cmd.clone();
+    server.fn_handler("/config", Method::Get, move |req| {
+        let uri = req.uri().to_string();
+        let dur = uri.split("pump_duration=").nth(1).unwrap_or("").split('&').next().unwrap_or("");
+        if let Ok(d) = dur.parse::<u64>() {
+            *pdc.lock().unwrap() = Some(d);
+            println!("[web] pump_duration_s -> {}", d);
+            req.into_ok_response()?.write_all(b"ok").map(|_| ())
+        } else {
+            req.into_status_response(400)?.write_all(b"invalid duration").map(|_| ())
+        }
     })?;
 
     // OTA：/update?url=http://192.168.x.x:8000/watering-firmware.bin
@@ -162,7 +177,7 @@ pub fn start(
     Ok(server)
 }
 
-fn render_json(s: &Snapshot) -> String {
+pub fn render_json(s: &Snapshot) -> String {
     serde_json::json!({
         "version": s.version,
         "ip": s.ip,
@@ -172,6 +187,7 @@ fn render_json(s: &Snapshot) -> String {
         "state": s.state,
         "pump_on": s.pump_on,
         "pump_manual": s.pump_manual,
+        "pump_duration_s": s.pump_duration_s,
         "daily_count": s.daily_count,
         "daily_limit": s.daily_limit,
         "wifi_ok": s.wifi_ok,
@@ -232,6 +248,9 @@ button{{width:100%;padding:10px;border:0;border-radius:8px;background:#34c759;co
 <div class="m">IP {} · 每 5 秒自动刷新 · 数据接口 /api/status</div>
 </div>
 <div class="c"><div class="m">水泵控制</div>
+<div class="r" style="align-items:center;margin-bottom:8px"><span>每次开启时长(秒)</span>
+<input id="pdur" type="number" value="{}" style="width:60px;margin:0;display:inline-block;text-align:center" onchange="fetch('/config?pump_duration='+this.value)">
+</div>
 <div style="display:flex;gap:8px">
 <button style="background:#e5484d" onclick="pump('on')">手动开</button>
 <button style="background:#888" onclick="pump('off')">手动关</button>
@@ -267,6 +286,6 @@ t.textContent='升级完成，设备已恢复（v'+j.version+'）';b.style.width
 }}
 if(sessionStorage.getItem('ota'))pollOta();</script>
 </body></html>"#,
-        s.daily_count, s.daily_limit, s.uptime_s / 60, s.version, s.ip
+        s.daily_count, s.daily_limit, s.uptime_s / 60, s.version, s.ip, s.pump_duration_s
     )
 }
