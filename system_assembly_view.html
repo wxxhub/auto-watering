@@ -1,0 +1,589 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <title>自动浇花系统 · 全系统实物接线与装配效果图</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            background: #14171c;
+            color: #e5e9f0;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            min-height: 100vh;
+            padding: 30px 20px;
+        }
+        h1 { font-size: 24px; font-weight: 700; color: #a3be8c; margin-bottom: 6px; }
+        p.subtitle { color: #8892b0; font-size: 14px; margin-bottom: 24px; }
+        
+        .stage {
+            position: relative;
+            width: 1080px;
+            height: 760px;
+            background: #1b2028;
+            border-radius: 16px;
+            box-shadow: 0 20px 50px rgba(0,0,0,0.6), inset 0 0 0 1px rgba(255,255,255,0.06);
+            overflow: hidden;
+        }
+        
+        /* SVG 连线层 */
+        svg.wiring {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 10;
+            pointer-events: none;
+        }
+        
+        /* 模块共有卡片 */
+        .card {
+            position: absolute;
+            background: #232936;
+            border-radius: 12px;
+            border: 1px solid rgba(255,255,255,0.1);
+            box-shadow: 0 10px 25px rgba(0,0,0,0.4);
+            z-index: 20;
+        }
+        .card-label {
+            position: absolute;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.5px;
+            text-transform: uppercase;
+            padding: 4px 8px;
+            border-radius: 6px;
+            background: rgba(0,0,0,0.4);
+            color: #88c0d0;
+            border: 1px solid rgba(136,192,208,0.3);
+        }
+
+        /* ------------------ 中心主板 PCB ------------------ */
+        .pcb-board {
+            top: 180px;
+            left: 360px;
+            width: 360px;
+            height: 480px;
+            background: #0d4a22; /* 经典绿油板 */
+            border: 3px solid #082d14;
+            border-radius: 10px;
+            box-shadow: 0 15px 35px rgba(0,0,0,0.6), inset 0 0 40px rgba(0,0,0,0.5);
+            z-index: 15;
+        }
+        .pcb-title {
+            position: absolute;
+            top: 15px;
+            right: 20px;
+            text-align: right;
+            font-family: monospace;
+            font-size: 11px;
+            color: #a3be8c;
+            line-height: 1.3;
+        }
+        
+        /* ESP32 插在排母上 */
+        .esp32-socket {
+            position: absolute;
+            top: 70px;
+            left: 110px;
+            width: 140px;
+            height: 250px;
+            background: #111;
+            border-radius: 6px;
+            border: 2px solid #333;
+            box-shadow: 0 6px 16px rgba(0,0,0,0.6);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        .esp32-chip {
+            width: 80px;
+            height: 90px;
+            background: #2a2d34;
+            border: 1px solid #444;
+            border-radius: 4px;
+            margin-top: 35px;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            font-family: monospace;
+            font-size: 9px;
+            color: #aaa;
+            box-shadow: inset 0 0 8px #000;
+        }
+        .esp32-antenna {
+            position: absolute;
+            top: 6px;
+            width: 75px;
+            height: 18px;
+            border: 2.5px solid #d08770;
+            border-bottom: none;
+        }
+        
+        /* 0.96 寸 OLED 屏 (发光) */
+        .oled-module {
+            position: absolute;
+            top: 50px;
+            left: 20px;
+            width: 75px;
+            height: 75px;
+            background: #000;
+            border: 2px solid #2e3440;
+            border-radius: 6px;
+            padding: 8px 6px;
+            box-shadow: 0 0 15px rgba(0,210,255,0.25);
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+        }
+        .oled-screen {
+            background: #05141e;
+            border: 1px solid #005f73;
+            border-radius: 3px;
+            height: 48px;
+            padding: 4px;
+            color: #00e5ff;
+            font-family: monospace;
+            font-size: 7.5px;
+            line-height: 1.25;
+            text-shadow: 0 0 3px #00e5ff;
+        }
+
+        /* 5V 继电器 */
+        .relay-block {
+            position: absolute;
+            bottom: 120px;
+            right: 25px;
+            width: 85px;
+            height: 65px;
+            background: #1b263b;
+            border: 1px solid #415a77;
+            border-radius: 4px;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            font-family: monospace;
+            font-size: 9px;
+            color: #e0e1dd;
+            box-shadow: 2px 4px 10px rgba(0,0,0,0.5);
+        }
+
+        /* 绿色接线端子 */
+        .screw-terminal {
+            position: absolute;
+            bottom: 125px;
+            right: 120px;
+            width: 55px;
+            height: 42px;
+            background: #2d6a4f;
+            border: 1px solid #1b4332;
+            border-radius: 4px;
+            display: flex;
+            justify-content: space-around;
+            align-items: center;
+            padding: 0 4px;
+        }
+        .screw-head {
+            width: 16px;
+            height: 16px;
+            background: #adb5bd;
+            border-radius: 50%;
+            border: 1px solid #495057;
+            position: relative;
+        }
+        .screw-head::after {
+            content: '';
+            position: absolute;
+            top: 6px;
+            left: 2px;
+            width: 10px;
+            height: 2px;
+            background: #343a40;
+            transform: rotate(35deg);
+        }
+
+        /* TP4056 充放电板 */
+        .tp4056-module {
+            position: absolute;
+            bottom: 20px;
+            left: 140px;
+            width: 80px;
+            height: 70px;
+            background: #003049;
+            border: 1px solid #669bbc;
+            border-radius: 4px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        .typec-port {
+            width: 32px;
+            height: 12px;
+            background: #ced4da;
+            border: 2px solid #6c757d;
+            border-radius: 5px;
+            margin-top: -6px;
+            box-shadow: 0 -2px 5px rgba(0,0,0,0.4);
+        }
+
+        /* XH2.54 插座 */
+        .xh-socket {
+            position: absolute;
+            bottom: 25px;
+            background: #edf2f4;
+            border: 1px solid #8d99ae;
+            border-radius: 3px;
+            height: 22px;
+            display: flex;
+            align-items: center;
+            justify-content: space-around;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.3);
+        }
+        .xh-3p { left: 20px; width: 48px; }
+        .xh-2p { left: 80px; width: 36px; }
+        .pin-dot { width: 4px; height: 4px; background: #2b2d42; border-radius: 1px; }
+
+        /* ------------------ 外围实体设备 ------------------ */
+
+        /* 1. 花盆与土壤湿度计 (左上) */
+        .pot-container {
+            top: 40px;
+            left: 40px;
+            width: 220px;
+            height: 230px;
+        }
+        .flower-pot {
+            position: absolute;
+            bottom: 15px;
+            left: 35px;
+            width: 150px;
+            height: 120px;
+            background: #7f4f24;
+            border-radius: 4px 4px 50px 50px;
+            border: 3px solid #582f0e;
+            box-shadow: 0 10px 20px rgba(0,0,0,0.5);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            color: #d4a373;
+            font-size: 13px;
+            font-weight: 700;
+        }
+        .soil-sensor-probe {
+            position: absolute;
+            top: 30px;
+            left: 80px;
+            width: 28px;
+            height: 110px;
+            background: #111;
+            border: 2px solid #ffd700;
+            border-radius: 4px 4px 15px 15px;
+            z-index: 25;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding-top: 6px;
+        }
+        .probe-line { width: 14px; height: 3px; background: #ffd700; margin-top: 6px; }
+
+        /* 2. 水箱与浮子开关/水泵 (右上) */
+        .tank-container {
+            top: 40px;
+            right: 40px;
+            width: 260px;
+            height: 310px;
+            background: rgba(30, 41, 59, 0.7);
+        }
+        .water-tank {
+            position: absolute;
+            bottom: 20px;
+            left: 25px;
+            width: 210px;
+            height: 220px;
+            border: 3px solid #38bdf8;
+            border-radius: 12px;
+            background: rgba(56, 189, 248, 0.08);
+            box-shadow: inset 0 0 30px rgba(56, 189, 248, 0.2);
+            overflow: hidden;
+        }
+        .water-body {
+            position: absolute;
+            bottom: 0;
+            left: 0;
+            width: 100%;
+            height: 65%;
+            background: linear-gradient(180deg, rgba(14, 165, 233, 0.4), rgba(2, 132, 199, 0.8));
+            border-top: 2px dashed #7dd3fc;
+        }
+        /* 沉水泵 */
+        .sub-pump {
+            position: absolute;
+            bottom: 10px;
+            left: 20px;
+            width: 55px;
+            height: 48px;
+            background: #1e293b;
+            border: 2px solid #64748b;
+            border-radius: 6px;
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            font-size: 9px;
+            color: #cbd5e1;
+            font-weight: 700;
+        }
+        /* 水位浮子 */
+        .float-switch {
+            position: absolute;
+            top: 45px;
+            right: 35px;
+            width: 22px;
+            height: 100px;
+            background: #e2e8f0;
+            border-radius: 4px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        .float-ball {
+            width: 36px;
+            height: 32px;
+            background: #0284c7;
+            border-radius: 50%;
+            border: 2px solid #bae6fd;
+            margin-top: 35px;
+        }
+
+        /* 3. 18650 锂电池盒 (左下) */
+        .battery-container {
+            bottom: 40px;
+            left: 50px;
+            width: 230px;
+            height: 110px;
+            padding: 15px;
+        }
+        .cell-18650 {
+            width: 100%;
+            height: 55px;
+            background: linear-gradient(90deg, #10b981 80%, #9ca3af 80%);
+            border-radius: 28px;
+            border: 2px solid #059669;
+            box-shadow: 0 4px 12px rgba(16, 185, 129, 0.3);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            font-size: 13px;
+            font-weight: 800;
+            color: #fff;
+            letter-spacing: 1px;
+            position: relative;
+        }
+        .cell-pos-tip {
+            position: absolute;
+            right: -6px;
+            width: 8px;
+            height: 20px;
+            background: #6b7280;
+            border-radius: 2px;
+        }
+
+        /* 4. Type-C 充电线接入 (中下) */
+        .charger-box {
+            bottom: 30px;
+            left: 450px;
+            position: absolute;
+            color: #94a3b8;
+            font-size: 11px;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            font-family: monospace;
+        }
+
+        /* 图例标注面板 */
+        .legend-bar {
+            margin-top: 18px;
+            display: flex;
+            gap: 20px;
+            background: #1b2028;
+            padding: 12px 24px;
+            border-radius: 30px;
+            border: 1px solid rgba(255,255,255,0.08);
+            font-size: 12px;
+        }
+        .legend-item { display: flex; align-items: center; gap: 8px; }
+        .color-dot { width: 12px; height: 12px; border-radius: 50%; }
+    </style>
+</head>
+<body>
+
+    <h1>🌱 自动浇花系统 · 终极全套接线与装配实物图</h1>
+    <p class="subtitle">PCB 集成了继电器驱动、TP4056 充放电管理、分压采样与插座式接口，所有外设插接即用，零面包板飞线。</p>
+
+    <div class="stage">
+        <!-- SVG 连线与导水管 -->
+        <svg class="wiring" viewBox="0 0 1080 760">
+            <defs>
+                <filter id="glow" x="-20%" y="-20%" width="140%" height="140%">
+                    <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#000" flood-opacity="0.8"/>
+                </filter>
+            </defs>
+
+            <!-- 1. 硅胶出水软管 (从水泵穿出，跨越主板，滴入花盆) -->
+            <path d="M 915 285 C 915 110, 480 80, 160 120" 
+                  fill="none" stroke="rgba(186, 230, 253, 0.45)" stroke-width="12" stroke-linecap="round"/>
+            <path d="M 915 285 C 915 110, 480 80, 160 120" 
+                  fill="none" stroke="rgba(56, 189, 248, 0.85)" stroke-width="8" stroke-linecap="round" stroke-dasharray="8 6"/>
+
+            <!-- 2. 土壤传感器 3P 杜邦线 (红白黑，接 J1) -->
+            <!-- VCC (3.3V) -->
+            <path d="M 120 70 C 120 400, 340 580, 385 645" fill="none" stroke="#ef4444" stroke-width="3" filter="url(#glow)"/>
+            <!-- GND -->
+            <path d="M 125 70 C 125 405, 345 585, 395 645" fill="none" stroke="#1f2937" stroke-width="3" filter="url(#glow)"/>
+            <!-- SIG (GPIO33) -->
+            <path d="M 130 70 C 130 410, 350 590, 405 645" fill="none" stroke="#eab308" stroke-width="3" filter="url(#glow)"/>
+
+            <!-- 3. 水位浮子开关 2P 信号线 (接 J2: GND & GPIO25) -->
+            <path d="M 985 110 C 985 450, 600 580, 450 645" fill="none" stroke="#3b82f6" stroke-width="3" filter="url(#glow)"/>
+            <path d="M 990 110 C 990 455, 605 585, 460 645" fill="none" stroke="#111827" stroke-width="3" filter="url(#glow)"/>
+
+            <!-- 4. 潜水泵 5V 动力电源线 (红/黑，接螺丝端子 J4) -->
+            <path d="M 890 300 C 890 400, 650 350, 500 325" fill="none" stroke="#ef4444" stroke-width="4" filter="url(#glow)"/>
+            <path d="M 885 300 C 885 405, 650 355, 500 340" fill="none" stroke="#111827" stroke-width="4" filter="url(#glow)"/>
+
+            <!-- 5. 18650 电池电源线 (接 TP4056 的 B+ / B-) -->
+            <path d="M 270 655 C 330 655, 420 660, 515 650" fill="none" stroke="#ef4444" stroke-width="4" filter="url(#glow)"/>
+            <path d="M 60 655 C 60 720, 430 710, 560 650" fill="none" stroke="#111827" stroke-width="4" filter="url(#glow)"/>
+
+            <!-- 6. Type-C 充电线插入 -->
+            <path d="M 540 760 L 540 680" fill="none" stroke="#94a3b8" stroke-width="6" stroke-linecap="round"/>
+        </svg>
+
+        <!-- 左上：花盆与土壤传感器 -->
+        <div class="card pot-container">
+            <span class="card-label">植物被测端 (绿植花盆)</span>
+            <!-- 土壤探头 -->
+            <div class="soil-sensor-probe">
+                <div class="probe-line"></div>
+                <div class="probe-line"></div>
+                <div class="probe-line"></div>
+            </div>
+            <!-- 花盆本体 -->
+            <div class="flower-pot">
+                薄荷盆栽 🌿
+            </div>
+        </div>
+
+        <!-- 右上：水箱、潜水泵与水位传感器 -->
+        <div class="card tank-container">
+            <span class="card-label">储水系统 (水箱/水桶)</span>
+            <div class="water-tank">
+                <div class="water-body"></div>
+                <!-- 5V 微型潜水泵 -->
+                <div class="sub-pump">
+                    <span>5V PUMP</span>
+                    <span>潜水泵</span>
+                </div>
+                <!-- 垂直浮子开关 -->
+                <div class="float-switch">
+                    <div class="float-ball"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- 左下：18650 锂电池供电 -->
+        <div class="card battery-container">
+            <span class="card-label" style="top:-10px; left:12px;">电池仓 (3.7V~4.2V)</span>
+            <div class="cell-18650">
+                18650 锂电池 2600mAh
+                <div class="cell-pos-tip"></div>
+            </div>
+        </div>
+
+        <!-- 中下：Type-C 外接充电线 -->
+        <div class="charger-box">
+            <span>⚡️ Type-C 5V 手机充电线 (随时插拔补电)</span>
+        </div>
+
+        <!-- 正中央：定制 PCB 主板 -->
+        <div class="card pcb-board">
+            <div class="pcb-title">
+                AUTO-WATERING<br>
+                ULTIMATE PCB V1.0<br>
+                <span style="color:#66bb6a">● POWER OK</span>
+            </div>
+
+            <!-- OLED 屏幕直插 -->
+            <div class="oled-module">
+                <div class="oled-screen">
+                    🌱 薄荷花盆<br>
+                    湿度: 42%<br>
+                    水位: 正常<br>
+                    水泵: [关]
+                </div>
+                <span style="font-size:7px; color:#666; text-align:center;">0.96" I2C OLED</span>
+            </div>
+
+            <!-- ESP32 30针核心板 (插在排母上) -->
+            <div class="esp32-socket">
+                <div class="esp32-antenna"></div>
+                <div class="esp32-chip">
+                    <b>ESP32</b>
+                    <span>DEVKIT V1</span>
+                    <span style="color:#4caf50; margin-top:4px;">WiFi/NTP OK</span>
+                </div>
+                <span style="font-size:8px; color:#777; margin-top:25px;">DOIT 30-PIN CORE</span>
+            </div>
+
+            <!-- 5V 继电器 -->
+            <div class="relay-block">
+                <b style="color:#64dfdf">5V RELAY</b>
+                <span style="font-size:8px; color:#aaa;">SRD-05VDC</span>
+                <span style="font-size:7px; color:#555;">隔离机械开关</span>
+            </div>
+
+            <!-- 水泵螺丝端子 -->
+            <div class="screw-terminal">
+                <div class="screw-head" title="水泵正极 +"></div>
+                <div class="screw-head" title="水泵负极 -"></div>
+            </div>
+            <span style="position:absolute; bottom:105px; right:124px; font-size:9px; color:#a3be8c; font-family:monospace;">PUMP +/-</span>
+
+            <!-- XH2.54 插座 (土壤) -->
+            <div class="xh-socket xh-3p" title="土壤湿度插座 (3.3V / GND / GPIO33)">
+                <div class="pin-dot"></div><div class="pin-dot"></div><div class="pin-dot"></div>
+            </div>
+            <span style="position:absolute; bottom:8px; left:22px; font-size:9px; color:#a3be8c; font-family:monospace;">SOIL(3P)</span>
+
+            <!-- XH2.54 插座 (水位) -->
+            <div class="xh-socket xh-2p" title="水位开关插座 (GND / GPIO25)">
+                <div class="pin-dot"></div><div class="pin-dot"></div>
+            </div>
+            <span style="position:absolute; bottom:8px; left:82px; font-size:9px; color:#a3be8c; font-family:monospace;">LEVEL(2P)</span>
+
+            <!-- TP4056 充放电保护模块 (贴装) -->
+            <div class="tp4056-module">
+                <div class="typec-port"></div>
+                <span style="font-size:8px; color:#90e0ef; margin-top:14px; font-weight:700;">TP4056</span>
+                <span style="font-size:6.5px; color:#aaa;">充放电+过放保护</span>
+            </div>
+            <span style="position:absolute; bottom:8px; left:145px; font-size:9px; color:#a3be8c; font-family:monospace;">BMS CHARGE</span>
+        </div>
+    </div>
+
+    <!-- 底部图例说明 -->
+    <div class="legend-bar">
+        <div class="legend-item"><div class="color-dot" style="background:#38bdf8;"></div><span>半透明蓝色：硅胶出水软管 (从水泵通向花盆)</span></div>
+        <div class="legend-item"><div class="color-dot" style="background:#eab308;"></div><span>黄色/红黑：传感器与水位信号线 (插防呆座)</span></div>
+        <div class="legend-item"><div class="color-dot" style="background:#ef4444;"></div><span>粗红粗黑：水泵动力供电线 (压螺丝端子)</span></div>
+        <div class="legend-item"><div class="color-dot" style="background:#10b981;"></div><span>绿色大电池：18650 锂电 (接在板载保护板)</span></div>
+    </div>
+
+</body>
+</html>

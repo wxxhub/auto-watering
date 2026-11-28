@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>浇花器主板 PCB 预览</title>
+    <style>
+        body { background: #222; color: white; font-family: sans-serif; display: flex; flex-direction: column; justify-content: center; align-items: center; height: 100vh; margin: 0; }
+        .container { display: flex; gap: 40px; align-items: center; }
+        .pcb { width: 450px; height: 650px; background: #005000; border-radius: 12px; position: relative; box-shadow: 0 15px 40px rgba(0,0,0,0.6), inset 0 0 20px rgba(0,255,0,0.1); border: 2px solid #003300; overflow: hidden; }
+        .silk { color: #f0f0f0; position: absolute; font-size: 12px; font-weight: bold; font-family: 'Courier New', monospace; text-shadow: 1px 1px 0 #000; }
+        .pad { background: #ffd700; border-radius: 50%; width: 6px; height: 6px; position: absolute; box-shadow: 0 0 2px rgba(255,215,0,0.5); }
+        .hole { background: #111; border-radius: 50%; width: 3px; height: 3px; position: absolute; top: 1.5px; left: 1.5px; }
+        
+        .esp32 { width: 140px; height: 280px; border: 2px solid #ddd; position: absolute; top: 60px; left: 155px; box-sizing: border-box; background: rgba(0,0,0,0.2); }
+        .esp32-chip { width: 80px; height: 100px; background: #444; position: absolute; top: 30px; left: 28px; box-shadow: inset 0 0 10px #000; border-radius: 2px; }
+        .esp32-antenna { width: 80px; height: 20px; border: 3px solid #b87333; position: absolute; top: 4px; left: 28px; border-bottom: none; }
+        
+        .relay { width: 100px; height: 80px; background: #0a0a0a; position: absolute; bottom: 100px; right: 40px; border: 1px solid #333; color: #888; text-align: center; line-height: 80px; font-size: 12px; box-shadow: 2px 2px 5px rgba(0,0,0,0.5); border-radius: 3px; }
+        
+        .terminal { width: 70px; height: 50px; background: #009900; position: absolute; bottom: 100px; right: 160px; border: 1px solid #004400; display: flex; justify-content: space-around; align-items: center; border-radius: 2px; box-shadow: inset 0 2px 5px rgba(255,255,255,0.2); }
+        .screw { width: 18px; height: 18px; background: #d0d0d0; border-radius: 50%; border: 1px solid #777; position: relative; box-shadow: inset 1px 1px 2px white, inset -1px -1px 2px #555; }
+        .screw::after { content: ''; position: absolute; width: 14px; height: 2px; background: #555; top: 8px; left: 2px; transform: rotate(45deg); }
+        
+        .xh { height: 24px; background: #e0e0e0; border: 1px solid #999; position: absolute; bottom: 30px; display: flex; justify-content: space-around; align-items: center; border-radius: 2px; box-shadow: 1px 1px 3px rgba(0,0,0,0.3); }
+        .xh-pin { width: 5px; height: 5px; background: #444; border-radius: 1px; }
+        
+        .xh-3p { left: 40px; width: 60px; }
+        .xh-2p { left: 120px; width: 45px; }
+        
+        /* TP4056 Module */
+        .tp4056 { left: 190px; width: 90px; height: 110px; background: #000088; bottom: 10px; border-radius: 5px; border: 1px solid #000044; position: absolute; box-shadow: 2px 2px 5px rgba(0,0,0,0.5); display: flex; flex-direction: column; align-items: center; justify-content: flex-start; }
+        .type-c { width: 30px; height: 15px; background: #ddd; border: 2px solid #999; border-radius: 6px; margin-top: -8px; box-shadow: inset 0 -2px 5px #777; }
+        .tp-chip { width: 20px; height: 15px; background: #111; margin-top: 15px; border-radius: 2px; }
+        .dw01-chip { width: 10px; height: 10px; background: #111; margin-top: 10px; margin-left: -20px; border-radius: 1px; }
+        .fs8205-chip { width: 15px; height: 10px; background: #111; margin-top: -10px; margin-left: 20px; border-radius: 1px; }
+        .tp-pad { width: 15px; height: 10px; background: #ffd700; position: absolute; border-radius: 2px; }
+        .tp-pad-b-plus { bottom: 10px; left: 10px; }
+        .tp-pad-b-minus { bottom: 10px; right: 10px; }
+        .tp-pad-out-plus { top: 10px; left: 10px; }
+        .tp-pad-out-minus { top: 10px; right: 10px; }
+
+        .oled-header { width: 60px; height: 15px; border: 1px dashed #aaa; position: absolute; top: 60px; left: 40px; display: flex; justify-content: space-around; align-items: center; }
+        
+        .pins-left, .pins-right { position: absolute; top: 0; bottom: 0; width: 10px; display: flex; flex-direction: column; justify-content: space-between; padding: 5px 0; }
+        .pins-left { left: -10px; }
+        .pins-right { right: -10px; }
+        .pin { width: 10px; height: 6px; background: #ffd700; border-radius: 1px; }
+        
+        /* Copper traces (decorative) */
+        .trace { position: absolute; background: rgba(0, 200, 0, 0.4); z-index: 0; }
+        
+        .legend { background: #333; padding: 20px; border-radius: 10px; width: 300px; }
+        .legend h3 { margin-top: 0; color: #4CAF50; }
+        .legend ul { padding-left: 20px; line-height: 1.6; }
+    </style>
+</head>
+<body>
+    <h2 style="margin-bottom: 30px;">自动浇花器 PCB 直观预览图</h2>
+    <div class="container">
+        <!-- PCB Board -->
+        <div class="pcb">
+            <!-- Decorative Traces -->
+            <div class="trace" style="top: 150px; left: 70px; width: 85px; height: 4px;"></div>
+            <div class="trace" style="top: 150px; left: 70px; width: 4px; height: 400px;"></div>
+            <div class="trace" style="bottom: 100px; left: 70px; width: 50px; height: 4px;"></div>
+            <div class="trace" style="bottom: 120px; right: 140px; width: 150px; height: 6px;"></div>
+            <div class="trace" style="bottom: 50px; right: 80px; width: 110px; height: 6px;"></div>
+            <div class="trace" style="bottom: 50px; right: 80px; width: 6px; height: 50px;"></div>
+            
+            <!-- Silkscreen -->
+            <div class="silk" style="top: 20px; left: 20px; font-size: 16px;">SMART WATERING<br>HUB V1.0</div>
+            <div class="silk" style="bottom: 20px; right: 20px; font-size: 10px;">Designed for<br>Home Assistant</div>
+            
+            <!-- OLED Header -->
+            <div class="oled-header">
+                <div class="pad"><div class="hole"></div></div>
+                <div class="pad" style="left: 15px"><div class="hole"></div></div>
+                <div class="pad" style="left: 30px"><div class="hole"></div></div>
+                <div class="pad" style="left: 45px"><div class="hole"></div></div>
+            </div>
+            <div class="silk" style="top: 40px; left: 40px;">OLED DISPLAY</div>
+            <div class="silk" style="top: 80px; left: 35px; font-size: 10px;">GND 3V3 SCL SDA</div>
+            
+            <!-- ESP32 -->
+            <div class="esp32">
+                <div class="esp32-antenna"></div>
+                <div class="esp32-chip"><div style="text-align: center; margin-top: 40px; font-size: 12px; color: #888;">ESP32<br>WROOM</div></div>
+                <div class="silk" style="bottom: -20px; left: 40px;">U1: ESP32 Core Board</div>
+                
+                <div class="pins-left" style="font-size:8px; line-height:14px; text-align:right; padding-right:15px; width:40px;">
+                    <div class="pin" style="position:absolute;right:-10px;top:5px"></div>EN<br>
+                    <div class="pin" style="position:absolute;right:-10px;top:19px"></div>VP(36)<br>
+                    <div class="pin" style="position:absolute;right:-10px;top:33px;background:#f55"></div>VN(39)<br>
+                    <div class="pin" style="position:absolute;right:-10px;top:47px"></div>34<br>
+                    <div class="pin" style="position:absolute;right:-10px;top:61px"></div>35<br>
+                    <div class="pin" style="position:absolute;right:-10px;top:75px"></div>32<br>
+                    <div class="pin" style="position:absolute;right:-10px;top:89px;background:#f55"></div>33<br>
+                    <div class="pin" style="position:absolute;right:-10px;top:103px;background:#f55"></div>25<br>
+                    <div class="pin" style="position:absolute;right:-10px;top:117px;background:#f55"></div>26<br>
+                    <div class="pin" style="position:absolute;right:-10px;top:131px"></div>27<br>
+                    <div class="pin" style="position:absolute;right:-10px;top:145px"></div>14<br>
+                    <div class="pin" style="position:absolute;right:-10px;top:159px"></div>12<br>
+                    <div class="pin" style="position:absolute;right:-10px;top:173px"></div>13<br>
+                    <div class="pin" style="position:absolute;right:-10px;top:187px"></div>GND<br>
+                    <div class="pin" style="position:absolute;right:-10px;top:201px"></div>VIN(5V)<br>
+                </div>
+                <div class="pins-right" style="font-size:8px; line-height:14px; text-align:left; padding-left:15px; width:40px;">
+                    <div class="pin" style="position:absolute;left:-10px;top:5px"></div>23<br>
+                    <div class="pin" style="position:absolute;left:-10px;top:19px;background:#f55"></div>22<br>
+                    <div class="pin" style="position:absolute;left:-10px;top:33px"></div>TX0<br>
+                    <div class="pin" style="position:absolute;left:-10px;top:47px"></div>RX0<br>
+                    <div class="pin" style="position:absolute;left:-10px;top:61px;background:#f55"></div>21<br>
+                    <div class="pin" style="position:absolute;left:-10px;top:75px"></div>19<br>
+                    <div class="pin" style="position:absolute;left:-10px;top:89px"></div>18<br>
+                    <div class="pin" style="position:absolute;left:-10px;top:103px"></div>5<br>
+                    <div class="pin" style="position:absolute;left:-10px;top:117px"></div>TX2<br>
+                    <div class="pin" style="position:absolute;left:-10px;top:131px"></div>RX2<br>
+                    <div class="pin" style="position:absolute;left:-10px;top:145px"></div>4<br>
+                    <div class="pin" style="position:absolute;left:-10px;top:159px"></div>2<br>
+                    <div class="pin" style="position:absolute;left:-10px;top:173px"></div>15<br>
+                    <div class="pin" style="position:absolute;left:-10px;top:187px"></div>GND<br>
+                    <div class="pin" style="position:absolute;left:-10px;top:201px"></div>3V3<br>
+                </div>
+            </div>
+            
+            <!-- Relay -->
+            <div class="relay">5V RELAY</div>
+            <div class="silk" style="bottom: 185px; right: 65px;">K1: Pump Relay</div>
+            
+            <!-- Pump Terminal -->
+            <div class="terminal">
+                <div class="screw"></div>
+                <div class="screw"></div>
+            </div>
+            <div class="silk" style="bottom: 155px; right: 165px;">PUMP_OUT</div>
+            <div class="silk" style="bottom: 85px; right: 175px; font-size: 14px;">+      -</div>
+            
+            <!-- Connectors -->
+            <div class="xh xh-3p">
+                <div class="xh-pin"></div><div class="xh-pin"></div><div class="xh-pin"></div>
+            </div>
+            <div class="silk" style="bottom: 60px; left: 50px;">SOIL SENSOR</div>
+            <div class="silk" style="bottom: 15px; left: 45px; font-size: 9px;">GND SIG 3V3</div>
+            
+            <div class="xh xh-2p">
+                <div class="xh-pin"></div><div class="xh-pin"></div>
+            </div>
+            <div class="silk" style="bottom: 60px; left: 120px;">LEVEL</div>
+            <div class="silk" style="bottom: 15px; left: 125px; font-size: 9px;">GND SIG</div>
+            
+            <!-- TP4056 BMS Module -->
+            <div class="tp4056">
+                <div class="type-c"></div>
+                <div class="tp-pad tp-pad-out-plus"></div>
+                <div class="tp-pad tp-pad-out-minus"></div>
+                <div class="tp-chip"></div>
+                <div class="dw01-chip"></div>
+                <div class="fs8205-chip"></div>
+                <div class="tp-pad tp-pad-b-plus"></div>
+                <div class="tp-pad tp-pad-b-minus"></div>
+            </div>
+            <div class="silk" style="bottom: 125px; left: 195px;">TYPE-C CHARGE</div>
+            <div class="silk" style="bottom: 15px; left: 195px; font-size: 10px;">B+ B- (TO BATTERY)</div>
+            
+            <!-- SMD components -->
+            <div style="position: absolute; bottom: 200px; right: 120px; width: 10px; height: 14px; background: #111; border: 1px solid #777;"></div>
+            <div class="silk" style="bottom: 200px; right: 135px; font-size: 10px;">Q1</div>
+            
+            <div style="position: absolute; bottom: 200px; right: 70px; width: 18px; height: 8px; background: #111; border: 1px solid #777; border-left: 3px solid #ccc;"></div>
+            <div class="silk" style="bottom: 212px; right: 70px; font-size: 10px;">D1</div>
+            
+            <div style="position: absolute; top: 120px; left: 110px; width: 6px; height: 12px; background: #111; border: 1px solid #777;"></div>
+            <div class="silk" style="top: 120px; left: 120px; font-size: 10px;">R2 (100k)</div>
+            
+            <div style="position: absolute; top: 140px; left: 110px; width: 6px; height: 12px; background: #111; border: 1px solid #777;"></div>
+            <div class="silk" style="top: 140px; left: 120px; font-size: 10px;">R3 (100k)</div>
+            
+            <!-- Mounting Holes -->
+            <div class="hole" style="top: 10px; left: 10px; width: 12px; height: 12px; background: #222; box-shadow: 0 0 0 3px #ffd700;"></div>
+            <div class="hole" style="top: 10px; right: 10px; width: 12px; height: 12px; background: #222; box-shadow: 0 0 0 3px #ffd700;"></div>
+            <div class="hole" style="bottom: 10px; left: 10px; width: 12px; height: 12px; background: #222; box-shadow: 0 0 0 3px #ffd700;"></div>
+            <div class="hole" style="bottom: 10px; right: 10px; width: 12px; height: 12px; background: #222; box-shadow: 0 0 0 3px #ffd700;"></div>
+        </div>
+        
+        <!-- Legend / Explanation -->
+        <div class="legend">
+            <h3>模块说明 (无需飞线)</h3>
+            <ul>
+                <li><b>U1 (中心):</b> 直接插您买的 ESP32 核心板。</li>
+                <li><b>PUMP_OUT (右下端子):</b> 把水泵的 2 根线拧在螺丝里，内置了晶体管和继电器。</li>
+                <li><b>SOIL (左下插座):</b> 插土壤湿度传感器的 3P 杜邦线，防插反。</li>
+                <li><b>LEVEL (下方插座):</b> 插水位浮子开关的 2P 线。</li>
+                <li><b>OLED (左上排母):</b> 把 0.96 寸屏幕直接插在板子上，不需要线。</li>
+                <li><b>BMS (中下模块):</b> 预留了 <b>TP4056 Type-C</b> 充放电保护模块的贴片/排针位。电池接模块下端的 <code>B+ B-</code>，模块上端的 <code>OUT+ OUT-</code> 已经通过铺铜连接到了主板的 5V/3V3 电源网络。支持边充边放和低压保护。</li>
+            </ul>
+        </div>
+    </div>
+</body>
+</html>
