@@ -33,9 +33,9 @@
     { des: 'R2', q: '0805W8F1003T5E', lcsc: 'C149504', x: 1060, y: 200, nets: { 1: 'BAT_SENSE', 2: 'GND' } },
     { des: 'C1', q: 'CC0805KRX7R9BB104', lcsc: 'C49678', x: 1060, y: 100, nets: { 1: 'BAT_SENSE', 2: 'GND' } },
     // 备用焊位：不进 BOM（addIntoBom=false），默认不焊
-    { des: 'R3', q: '0805W8F1002T5E_C17414', lcsc: 'C17414', x: 250, y: 720, bom: false, title: '【备用·默认不焊】水位上拉 10k', nets: { 1: 'WATER_LEVEL', 2: '+3V3' } },
-    { des: 'R4', q: '0805W8F4701T5E', lcsc: 'C17673', x: 250, y: 650, bom: false, title: '【备用·默认不焊】SCL 上拉 4.7k', nets: { 1: 'I2C_SCL', 2: '+3V3' } },
-    { des: 'R5', q: '0805W8F4701T5E', lcsc: 'C17673', x: 250, y: 580, bom: false, title: '【备用·默认不焊】SDA 上拉 4.7k', nets: { 1: 'I2C_SDA', 2: '+3V3' } },
+    { des: 'R3', q: '0805W8F1002T5E_C17414', lcsc: 'C17414', x: 250, y: 720, title: '水位上拉 10k', nets: { 1: 'WATER_LEVEL', 2: '+3V3' } },
+    { des: 'R4', q: '0805W8F1002T5E_C17414', lcsc: 'C17414', x: 250, y: 650, title: 'SCL 上拉 10k', nets: { 1: 'I2C_SCL', 2: '+3V3' } },
+    { des: 'R5', q: '0805W8F1002T5E_C17414', lcsc: 'C17414', x: 250, y: 580, title: 'SDA 上拉 10k', nets: { 1: 'I2C_SDA', 2: '+3V3' } },
     // ---- v2.2 补光灯（USB-A 母座 + 低边 MOS）----
     { des: 'J8', q: 'USB-A-F', lcsc: 'C2904892', x: 450, y: 600, title: '补光灯 USB-A（5V ≤1A）', nets: { 1: '+5V', 2: 'USB_DCP', 3: 'USB_DCP', 4: 'LAMP_N' } },
     { des: 'Q1', q: 'AO3400A_C20917', lcsc: 'C20917', x: 650, y: 720, title: '补光灯开关 MOS (AO3400A)', nets: { 1: 'LAMP_GATE', 2: 'GND', 3: 'LAMP_N' } },

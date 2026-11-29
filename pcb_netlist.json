@@ -99,16 +99,6 @@
       "description": "Q1/Q2 栅极限流电阻"
     },
     {
-      "designator": "R3",
-      "component": "10kΩ 0805 1% 贴片电阻 (0805W8F1002T5E, LCSC C17414, 基础库)",
-      "description": "【备用·不进BOM】水位开关外部上拉，默认不贴"
-    },
-    {
-      "designator": "R4, R5",
-      "component": "4.7kΩ 0805 1% 贴片电阻 (0805W8F4701T5E, LCSC C17673, 基础库)",
-      "description": "【备用·不进BOM】I2C 上拉，默认不贴"
-    },
-    {
       "designator": "C1",
       "component": "100nF 50V X7R 0805 贴片电容 (CC0805KRX7R9BB104, LCSC C49678, 基础库)",
       "description": "电池分压 ADC 滤波"
@@ -132,6 +122,11 @@
       "designator": "SW1",
       "component": "TS-1187A-B-A-B 贴片轻触开关 (LCSC C318884, 基础库)",
       "description": "充放电板开关键（经 J11 接 YD-UPS KEY/GND，对角脚 1/4）"
+    },
+    {
+      "designator": "R3, R4, R5",
+      "component": "10kΩ 0805 1% 贴片电阻 (0805W8F1002T5E, LCSC C17414, 基础库)",
+      "description": "R3 水位开关外部上拉；R4/R5 I2C (SCL/SDA) 外部上拉（10kΩ 既能兜底也不怕和 OLED/BH1750 自带上拉冲突）"
     }
   ],
   "esp32_pinout_doit_v1_30pin": {
