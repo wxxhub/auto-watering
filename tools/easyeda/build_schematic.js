@@ -37,11 +37,11 @@
     { des: 'R4', q: '0805W8F1002T5E_C17414', lcsc: 'C17414', x: 250, y: 650, title: 'SCL 上拉 10k', nets: { 1: 'I2C_SCL', 2: '+3V3' } },
     { des: 'R5', q: '0805W8F1002T5E_C17414', lcsc: 'C17414', x: 250, y: 580, title: 'SDA 上拉 10k', nets: { 1: 'I2C_SDA', 2: '+3V3' } },
     // ---- v2.2 补光灯（USB-A 母座 + 低边 MOS）----
-    { des: 'J8', q: 'USB-A-F', lcsc: 'C2904892', x: 450, y: 600, title: '补光灯 USB-A（5V ≤1A）', nets: { 1: '+5V', 2: 'USB_DCP', 3: 'USB_DCP', 4: 'LAMP_N' } },
+    { des: 'J8', q: 'KH-AF90DIP-112', lcsc: 'C503996', x: 450, y: 600, title: '补光灯 USB-A（5V ≤1A）', nets: { 1: '+5V', 2: 'USB_DCP', 3: 'USB_DCP', 4: 'LAMP_N' } },
     { des: 'Q1', q: 'AO3400A_C20917', lcsc: 'C20917', x: 650, y: 720, title: '补光灯开关 MOS (AO3400A)', nets: { 1: 'LAMP_GATE', 2: 'GND', 3: 'LAMP_N' } },
     { des: 'R6', q: '0805W8F1000T5E', lcsc: 'C17408', x: 450, y: 760, title: 'IO27 PWM → 栅极 100Ω', nets: { 1: 'LAMP_PWM', 2: 'LAMP_GATE' } },
     { des: 'R7', q: '0805W8F1003T5E', lcsc: 'C149504', x: 450, y: 690, title: '栅极下拉 100k（上电灯灭）', nets: { 1: 'LAMP_GATE', 2: 'GND' } },
-    { des: 'D1', q: 'SS34_C8678', lcsc: 'C8678', x: 650, y: 600, title: '续流二极管 SS34', nets: { 1: '+5V', 2: 'LAMP_N' } },
+    { des: 'D1', q: 'SS34_C8678', lcsc: 'C8678', x: 700, y: 600, title: '续流二极管 SS34', nets: { 1: '+5V', 2: 'LAMP_N' } },
     { des: 'J9', q: 'PZ254V-11-04P', lcsc: 'C2691448', x: 650, y: 530, title: '光照 BH1750 GND/3V3/SCL/SDA', nets: { 1: 'GND', 2: '+3V3', 3: 'I2C_SCL', 4: 'I2C_SDA' } },
     // ---- v2.2 扩展口 2x12 ----
     { des: 'J10', q: 'PZ254V-12-24P', lcsc: 'C492429', x: 450, y: 160, title: '扩展口 2x12（全部空闲 GPIO）', nets: {
@@ -52,8 +52,8 @@
     { des: 'SW1', q: 'TS-1187A-B-A-B', lcsc: 'C318884', x: 900, y: 760, title: 'UPS 开关键（对角脚 1/4）', nets: { 1: 'UPS_KEY', 4: 'GND' } },
     { des: 'J11', q: 'PZ254V-11-02P', lcsc: 'C492401', x: 1100, y: 780, title: 'UPS KEY/GND', nets: { 1: 'UPS_KEY', 2: 'GND' } },
     // ---- v2.4 水泵快拆 + 外壳按钮 ----
-    { des: 'J13', q: 'USB-A-F', lcsc: 'C2904892', x: 900, y: 690, title: '水泵 USB-A（快拆）', nets: { 1: '+5V', 2: 'USB_DCP2', 3: 'USB_DCP2', 4: 'PUMP_N' } },
-    { des: 'D2', q: 'SS34_C8678', lcsc: 'C8678', x: 1100, y: 700, title: '水泵续流 SS34', nets: { 1: '+5V', 2: 'PUMP_N' } },
+    { des: 'J13', q: 'KH-AF90DIP-112', lcsc: 'C503996', x: 900, y: 690, title: '水泵 USB-A（快拆）', nets: { 1: '+5V', 2: 'USB_DCP2', 3: 'USB_DCP2', 4: 'PUMP_N' } },
+    { des: 'D2', q: 'SS34_C8678', lcsc: 'C8678', x: 1160, y: 700, title: '水泵续流 SS34', nets: { 1: '+5V', 2: 'PUMP_N' } },
     { des: 'J12', q: 'PZ254V-11-02P', lcsc: 'C492401', x: 1100, y: 820, title: '外壳电源按钮 EXT KEY', nets: { 1: 'UPS_KEY', 2: 'GND' } },
     // ---- v2.6 水泵 MOS 低边开关（继电器触点并联作备份）----
     { des: 'Q2', q: 'AO3400A_C20917', lcsc: 'C20917', x: 250, y: 150, title: '水泵开关 MOS (AO3400A)', nets: { 1: 'PUMP_GATE', 2: 'GND', 3: 'PUMP_N' } },

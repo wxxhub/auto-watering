@@ -55,7 +55,7 @@
     },
     {
       "designator": "J8",
-      "component": "USB-A 母座 弯插 (USB-AF-DIP-154-HW-S, LCSC C2904892)",
+      "component": "USB-A 母座 弯插 (KH-AF90DIP-112, LCSC C503996)",
       "description": "补光灯插座：插 5V USB 植物补光灯（建议 ≤1A/5W）。D+/D- 短接（充电口标识），外壳不接地（低边开关，外壳接地会让灯常亮）"
     },
     {
@@ -75,7 +75,7 @@
     },
     {
       "designator": "J13",
-      "component": "USB-A 母座 弯插 (USB-AF-DIP-154-HW-S, LCSC C2904892)",
+      "component": "USB-A 母座 弯插 (KH-AF90DIP-112, LCSC C503996)",
       "description": "水泵快拆：插 5V USB 水泵。VBUS 常接 +5V，GND 脚经 Q2（或备份继电器）低边开关；外壳不接地；D+/D- 短接"
     },
     {
