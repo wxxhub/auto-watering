@@ -1,26 +1,22 @@
-//! 自动浇花固件 v0.4「深度睡眠薄荷版」（esp-idf-svc / std 版）
+//! 自动浇花固件 v0.4.5「远程调试 + 动态休眠 + 土壤校准版」（esp-idf-svc / std 版）
 //!
-//! 接线（与 v0.1 一致）：
+//! 接线（底板 v2.7）：
 //!   - 土壤湿度传感器 AOUT → GPIO33（ADC1_CH5，11dB 衰减，12 位）
 //!   - 水位开关（浮子开关） → GPIO25（内部上拉；高=正常，低=缺水）
 //!   - 泵/继电器控制       → GPIO26（高=开泵，上电默认关）
 //!   - OLED SSD1306        → SDA=GPIO21 / SCL=GPIO22（可选）
 //!   - 电池电压监测         → GPIO39（VN 脚）：BAT+ 经 100k/100k 分压接入，
-//!                          读数×2 即电池电压；未接线时显示为空
+//!                          eFuse 线性校准读数×2 即电池电压；未接线时显示为空
 //!
 //! 联网功能（WiFi 凭据经编译环境变量注入，未设置则纯串口模式）：
 //!   WIFI_SSID / WIFI_PASS   WiFi 名称与密码（2.4G）
-//!   WEATHER_LAT / WEATHER_LON  天气查询坐标（默认北京）
+//!   WEATHER_LAT / WEATHER_LON  天气查询坐标（默认自动定位）
 //!
-//! 设备网页：浏览器访问设备 IP——状态页 /、JSON API /api/status、
-//! OTA 触发 /update?url=http://.../watering-firmware.bin
-//!
-//! 深度睡眠主流程（电池长续航核心，薄荷怕涝调优）：
-//!   醒着 45s 窗口内完成：初始化 → WiFi/NTP 对时 → 天气拉取一次 →
-//!   网页/串口控制台可用 → 控制器循环（含分段浇水）；窗口结束时若泵
-//!   正在浇水则推迟到本轮浇完，然后 GPIO26 拉低、深度睡眠 30 分钟。
-//!   每日浇水计数持久化在 NVS，深度睡眠重启不丢；时间统一用 NTP 校准
-//!   后的绝对时间（Unix epoch），跨睡眠唤醒的日界/间隔判断仍有效。
+//! 设备网页：http://192.168.31.250:8080/
+//!   - 状态页 /、JSON API /api/status、实时日志 /api/logs
+//!   - 水泵手动控制 /pump?cmd=on|off|auto
+//!   - 远程配置 /config?pump_duration=30&raw_dry=...&raw_wet=...&sleep_enabled=0|1&sleep_secs=1800&awake_secs=60&hold_awake=0|1&modem_sleep=0|1
+//!   - 远程重启 /reboot、测试深睡 /sleep_now?secs=60、OTA 升级 /update?url=...
 
 mod display;
 mod ota_update;
@@ -28,6 +24,8 @@ mod web;
 mod weather;
 mod wifi;
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -42,6 +40,7 @@ use esp_idf_svc::hal::gpio::{Gpio25, Gpio26, Input, InputOutput, PinDriver, Pull
 use esp_idf_svc::hal::i2c::{I2cConfig, I2cDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::prelude::*;
+use esp_idf_svc::mqtt::client::{EspMqttClient, EventPayload, MqttClientConfiguration, QoS};
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs};
 use esp_idf_svc::wifi::{BlockingWifi, EspWifi};
 
@@ -54,22 +53,292 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const WIFI_SSID: Option<&str> = option_env!("WIFI_SSID");
 const WIFI_PASS: Option<&str> = option_env!("WIFI_PASS");
 
-/// 深度睡眠时长（秒）：30 分钟醒一次检查湿度/浇水。
-const SLEEP_SECS: u64 = 30 * 60;
-/// 每次唤醒的醒着窗口（秒）：窗口内联网跑控制循环，窗口结束即入睡。
-const AWAKE_WINDOW_SECS: u64 = 45;
-/// 常开模式：false = 永不深度睡眠（网页常在，耗电 ~100mA，电池撑 1-2 天）。
-/// 挂盆长期运行时改 true（每 30min 醒 45s，电池撑约 3 周）。
-const DEEP_SLEEP_ENABLED: bool = false;
+/// 深度睡眠默认时长（秒）：白天 30 分钟醒一次；夜间（21:00~07:00）自动拉长到 2 小时降频省电。
+const DEFAULT_SLEEP_SECS: u64 = 30 * 60;
+const NIGHT_SLEEP_SECS: u64 = 2 * 3600;
+/// 每次唤醒的默认醒着窗口（秒）。
+const DEFAULT_AWAKE_WINDOW_SECS: u64 = 60;
+/// OLED 自动息屏超时（秒）：开机/按键/浇水/网页访问后亮屏 30 秒自动熄灭。
+const OLED_TIMEOUT_SECS: u64 = 30;
 
-/// 土壤湿度读数标定（12 位 ADC 原始值），等传感器接好后实测再调。
-const MOISTURE_RAW_DRY: u16 = 3500;
-const MOISTURE_RAW_WET: u16 = 1500;
+/// 土壤湿度默认标定值（12 位 ADC 原始值），可通过网页一键校准并写入 NVS。
+const DEFAULT_MOISTURE_RAW_DRY: u16 = 3100;
+const DEFAULT_MOISTURE_RAW_WET: u16 = 1800;
 
-/// 电池分压比：BAT+ → 100k → GPIO39 → 100k → GND，故读数 ×2。
-const BATTERY_DIVIDER: f32 = 2.0;
+/// 电池分压比：
+/// - 主板 J6 (GPIO39)：接 Solar Energy Manager C 的 J12.V_BAT（4.7k/10k 分压，戴维南等效 0.6803×/3.2kΩ）
+///   再经主板 J6 的 100k/100k 二次分压，总系数 = (14.7/10) × (203.2/200) × 2 = 2.987；
+///   4.20V 满电时 GPIO39 仅 1.41V，完美落在老款 ESP32 ADC 0.15~2.45V 线性黄金区！
+/// - 扩展口 J10 Pin12 (GPIO36 / VP)：兼容直连 J12.V_BAT（4.7k/10k 分压，系数 1.47，>3.6V 时会受 ESP32 ADC 2.45V 上限压缩）。
+const BATTERY_DIVIDER_J6: f32 = 2.987;
+const BATTERY_DIVIDER_J12: f32 = 1.47;
 /// 低于此电压视为未接线（悬空脚噪声兜底）。
 const BATTERY_NOT_WIRED_V: f32 = 1.0;
+/// 电池健康保护阈值（仅放电态生效）：<3.40V 禁泵，<3.25V 持续 30s 触发软关机。
+const BATTERY_PUMP_MIN_V: f32 = 3.40;
+const BATTERY_CUTOFF_V: f32 = 3.25;
+const BATTERY_FULL_V: f32 = 4.15;
+/// 充满后继续展示 FULL 画面时长（秒），超时息屏防 OLED 烧屏。
+const FULL_OLED_KEEP_SECS: u64 = 5 * 60;
+/// 网页一键预览充电动画默认时长（秒）。
+const DEMO_ANIM_SECS: u64 = 20;
+/// 土壤电容探头有效 ADC 原始值区间（超出视为探头未接/虚接，拒绝自动抽水）。
+const SOIL_RAW_MIN_VALID: u16 = 300;
+const SOIL_RAW_MAX_VALID: u16 = 4000;
+/// 常驻模式下天气白天刷新间隔（秒）：仅 07:00~19:00 刷新，夜间不拉。
+const WEATHER_REFRESH_SECS: u64 = 6 * 3600;
+/// MQTT 空闲心跳上报周期（秒）：从 2s 降至 60s 砍掉 97% 射频发包；状态变化（水泵/充电/低电/水位等）仍立刻推送。
+const MQTT_HEARTBEAT_SECS: u64 = 60;
+
+/// 离线缓存最大条数（每条 24 字节，48 条 ≈ 1.15 KB，可覆盖 24 小时 30 分钟周期全断网缓存）。
+const MAX_PENDING_SAMPLES: usize = 48;
+const NVS_PENDING_KEY: &str = "pend_log";
+
+/// 单条断网缓存遥测记录（固定 24 字节小端编码，存入 NVS 跨深睡/掉电不丢）。
+#[derive(Clone, Copy, Debug)]
+struct PendingSample {
+    ts_unix: u64,
+    bat_mv: u16,
+    bat_pct: u8,
+    charge_state: u8, // 0=Discharging, 1=Charging, 2=Full
+    moisture_raw: u16,
+    moisture_x10: u16, // 0..1000
+    flags: u8,         // b0=probe_ok b1=water_ok b2=pump_on b3=low_lock b4=sleep_en b5=chrg b6=done b7=src_j6
+    daily_count: u8,
+    rssi: i8,
+    rst_code: u8,
+    wake_code: u8,
+    sleep_mins: u16,
+    _pad: u8,
+}
+
+impl PendingSample {
+    const SIZE: usize = 24;
+
+    fn to_bytes(self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..8].copy_from_slice(&self.ts_unix.to_le_bytes());
+        b[8..10].copy_from_slice(&self.bat_mv.to_le_bytes());
+        b[10] = self.bat_pct;
+        b[11] = self.charge_state;
+        b[12..14].copy_from_slice(&self.moisture_raw.to_le_bytes());
+        b[14..16].copy_from_slice(&self.moisture_x10.to_le_bytes());
+        b[16] = self.flags;
+        b[17] = self.daily_count;
+        b[18] = self.rssi as u8;
+        b[19] = self.rst_code;
+        b[20] = self.wake_code;
+        b[21..23].copy_from_slice(&self.sleep_mins.to_le_bytes());
+        b[23] = self._pad;
+        b
+    }
+
+    fn from_bytes(b: &[u8]) -> Option<Self> {
+        if b.len() != Self::SIZE {
+            return None;
+        }
+        Some(Self {
+            ts_unix: u64::from_le_bytes(b[0..8].try_into().ok()?),
+            bat_mv: u16::from_le_bytes(b[8..10].try_into().ok()?),
+            bat_pct: b[10],
+            charge_state: b[11],
+            moisture_raw: u16::from_le_bytes(b[12..14].try_into().ok()?),
+            moisture_x10: u16::from_le_bytes(b[14..16].try_into().ok()?),
+            flags: b[16],
+            daily_count: b[17],
+            rssi: b[18] as i8,
+            rst_code: b[19],
+            wake_code: b[20],
+            sleep_mins: u16::from_le_bytes(b[21..23].try_into().ok()?),
+            _pad: b[23],
+        })
+    }
+
+    fn to_backfill_json(&self) -> String {
+        let chg_str = match self.charge_state {
+            1 => "Charging",
+            2 => "Full",
+            _ => "Discharging",
+        };
+        let probe_ok = (self.flags & 1) != 0;
+        let water_ok = (self.flags & 2) != 0;
+        let pump_on = (self.flags & 4) != 0;
+        let low_lock = (self.flags & 8) != 0;
+        let sleep_en = (self.flags & 16) != 0;
+        let chrg_pin = (self.flags & 32) != 0;
+        let done_pin = (self.flags & 64) != 0;
+        let src = if (self.flags & 128) != 0 { "J6" } else { "J12" };
+        let bat_v = if self.bat_mv > 0 {
+            format!("{:.3}", self.bat_mv as f32 / 1000.0)
+        } else {
+            "null".to_string()
+        };
+        let bat_p = if self.bat_mv > 0 {
+            format!("{}", self.bat_pct)
+        } else {
+            "null".to_string()
+        };
+        let rssi_s = if self.rssi != 0 {
+            format!("{}", self.rssi)
+        } else {
+            "null".to_string()
+        };
+        let sleep_s = (self.sleep_mins as u64) * 60;
+        format!(
+            concat!(
+                "{{\"backfill\":true,\"ts_unix\":{},\"version\":\"{}\",",
+                "\"battery\":{{\"voltage\":{},\"percent\":{},\"charge_state\":\"{}\",",
+                "\"chrg_pin\":{},\"done_pin\":{},\"low_lock\":{},\"src\":\"{}\"}},",
+                "\"moisture\":{:.3},\"moisture_raw\":{},\"probe_ok\":{},",
+                "\"level\":\"{}\",\"pump_on\":{},\"daily_count\":{},\"daily_limit\":5,",
+                "\"rssi\":{},\"uptime_s\":20,",
+                "\"sleep\":{{\"enabled\":{},\"sleep_secs\":{},\"modem_sleep\":true}},",
+                "\"state\":\"Sleeping({}s)\",\"reset_reason\":\"rst={}, wake={}\"}}"
+            ),
+            self.ts_unix,
+            VERSION,
+            bat_v,
+            bat_p,
+            chg_str,
+            chrg_pin,
+            done_pin,
+            low_lock,
+            src,
+            self.moisture_x10 as f32 / 1000.0,
+            self.moisture_raw,
+            probe_ok,
+            if water_ok { "Normal" } else { "Low" },
+            pump_on,
+            self.daily_count,
+            rssi_s,
+            sleep_en,
+            sleep_s,
+            sleep_s,
+            self.rst_code,
+            self.wake_code,
+        )
+    }
+}
+
+fn load_pending_samples(nvs_part: &EspDefaultNvsPartition) -> Vec<PendingSample> {
+    let Ok(nvs) = EspNvs::new(nvs_part.clone(), "watering", false) else {
+        return Vec::new();
+    };
+    let Ok(Some(len)) = nvs.blob_len(NVS_PENDING_KEY) else {
+        return Vec::new();
+    };
+    if len == 0 || len > MAX_PENDING_SAMPLES * PendingSample::SIZE || len % PendingSample::SIZE != 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; len];
+    if nvs.get_blob(NVS_PENDING_KEY, &mut buf).ok().flatten().is_none() {
+        return Vec::new();
+    }
+    buf.chunks_exact(PendingSample::SIZE)
+        .filter_map(PendingSample::from_bytes)
+        .collect()
+}
+
+fn save_pending_samples(nvs_part: &EspDefaultNvsPartition, items: &[PendingSample]) {
+    let Ok(mut nvs) = EspNvs::new(nvs_part.clone(), "watering", true) else {
+        return;
+    };
+    if items.is_empty() {
+        let _ = nvs.remove(NVS_PENDING_KEY);
+        return;
+    }
+    let start = items.len().saturating_sub(MAX_PENDING_SAMPLES);
+    let mut buf = Vec::with_capacity((items.len() - start) * PendingSample::SIZE);
+    for s in &items[start..] {
+        buf.extend_from_slice(&s.to_bytes());
+    }
+    let _ = nvs.set_blob(NVS_PENDING_KEY, &buf);
+}
+
+/// 远程日志环形缓冲区最大行数。
+const LOG_RING_CAPACITY: usize = 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChargeState {
+    Discharging,
+    Charging,
+    Full,
+}
+
+impl ChargeState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChargeState::Discharging => "Discharging",
+            ChargeState::Charging => "Charging",
+            ChargeState::Full => "Full",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 远程日志环形缓冲区（同时打印到串口 + 保存到内存供 /api/logs 查看）
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct LogRing {
+    inner: Arc<Mutex<VecDeque<String>>>,
+    boot: Instant,
+}
+
+impl LogRing {
+    fn new(boot: Instant) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(VecDeque::with_capacity(LOG_RING_CAPACITY))),
+            boot,
+        }
+    }
+
+    pub fn push(&self, msg: impl AsRef<str>) {
+        let s = msg.as_ref();
+        println!("{s}");
+        let line = format!("[{:>5}s] {s}", self.boot.elapsed().as_secs());
+        if let Ok(mut q) = self.inner.lock() {
+            if q.len() >= LOG_RING_CAPACITY {
+                q.pop_front();
+            }
+            q.push_back(line);
+        }
+    }
+
+    pub fn dump(&self) -> String {
+        self.inner
+            .lock()
+            .map(|q| q.iter().cloned().collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 远程可调运行参数（通过网页 /config 修改，主循环消费并落盘 NVS）
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+pub struct ConfigUpdate {
+    pub pump_duration_s: Option<u64>,
+    pub raw_dry: Option<u16>,
+    pub raw_wet: Option<u16>,
+    pub sleep_enabled: Option<bool>,
+    pub sleep_secs: Option<u64>,
+    pub awake_secs: Option<u64>,
+    pub modem_sleep: Option<bool>,
+    /// 临时保持唤醒（仅本次上电有效，方便远程调试/OTA）
+    pub hold_awake: Option<bool>,
+    /// 立即测试深睡 N 秒（不改默认配置，用来验证 UPS 充放电板是否 32s 断电）
+    pub sleep_now_secs: Option<u64>,
+    /// 远程控制 OLED 亮屏(true) / 息屏(false)
+    pub oled_wake: Option<bool>,
+    /// 远程触发浇花充电动画预览 N 秒（0~100% 演示成长）
+    pub oled_demo_secs: Option<u64>,
+    /// 启用 J10 IO34 硬件 VIN 分压充电检测（需 100k+100k 分压接 VIN）
+    pub vin_gpio: Option<bool>,
+    /// OLED 方向模式：0=正常, 1=水平镜像(默认), 2=倒180°, 3=180°+镜像
+    pub oled_mode: Option<u8>,
+}
 
 // ---------------------------------------------------------------------------
 // 共享状态快照（主循环写，网页/天气线程读）
@@ -78,6 +347,10 @@ const BATTERY_NOT_WIRED_V: f32 = 1.0;
 #[derive(Clone, Default)]
 pub struct Snapshot {
     pub moisture: f32,
+    pub moisture_raw: u16,
+    pub probe_ok: bool,
+    pub raw_dry: u16,
+    pub raw_wet: u16,
     pub level: String,
     pub state: String,
     pub pump_on: bool,
@@ -86,7 +359,10 @@ pub struct Snapshot {
     pub uptime_s: u64,
     pub ip: String,
     pub wifi_ok: bool,
+    pub rssi: Option<i32>,
     pub version: &'static str,
+    pub ota_slot: String,
+    pub reset_reason: String,
     pub city: String,
     pub weather_desc: String,
     pub temp_c: Option<f32>,
@@ -95,21 +371,40 @@ pub struct Snapshot {
     pub battery_v: Option<f32>,
     /// 电池电量百分比（按 3.0~4.2V 锂电曲线估算）
     pub battery_pct: Option<u8>,
+    /// 充电状态："Discharging" | "Charging" | "Full"
+    pub charge_state: String,
+    /// 是否因低电（<3.40V）锁定水泵
+    pub batt_low_lock: bool,
+    /// 是否启用 J10 IO34/IO35 硬件 CHRG/DONE 充电检测
+    pub vin_gpio: bool,
+    /// 硬件 CHRG(IO34) / DONE(IO35) 原始电平（用于接线自检）
+    pub chrg_pin: bool,
+    pub done_pin: bool,
+    /// 电池电压采样来源："J6" | "J12" | "none"
+    pub batt_src: String,
     /// 水泵处于手动模式（非自动浇花控制）
     pub pump_manual: bool,
+    /// 每次水泵开启时间（秒），用于自动与手动
+    pub pump_duration_s: u64,
+    /// 休眠配置与实时倒计时
+    pub sleep_enabled: bool,
+    pub sleep_secs: u64,
+    pub awake_secs: u64,
+    pub modem_sleep: bool,
+    pub hold_awake: bool,
+    pub sleep_in_s: Option<u64>,
+    pub oled_on: bool,
+    pub oled_mode: u8,
 }
 
 // ---------------------------------------------------------------------------
 // 时钟：基于 NTP 校准后的系统绝对时间（Unix epoch）。
-// 深度睡眠唤醒等同重启，开机相对时间会归零；只有绝对时间才能让
-// NVS 持久化的"日界起点 / 上次浇水时间"跨睡眠唤醒仍然有意义。
 // ---------------------------------------------------------------------------
 
 struct SystemClock;
 
 impl Clock for SystemClock {
     fn now(&self) -> Duration {
-        // NTP 未同步时 SystemTime 从 1970 起步，unwrap 不会失败（时钟恒晚于 epoch）
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
@@ -117,20 +412,58 @@ impl Clock for SystemClock {
 }
 
 // ---------------------------------------------------------------------------
-// 真机 HAL：ADC / GPIO（实现 watering-core 的传感器/泵 trait）
+// 真机 HAL：ADC / GPIO
 // ---------------------------------------------------------------------------
+
+struct SoilCal {
+    raw_dry: AtomicU16,
+    raw_wet: AtomicU16,
+    last_raw: AtomicU16,
+    probe_ok: AtomicBool,
+}
 
 struct IdfSoil {
     channel: AdcChannelDriver<'static, esp_idf_svc::hal::gpio::Gpio33, Arc<AdcDriver<'static, ADC1>>>,
+    cal: Arc<SoilCal>,
 }
 
 impl SoilMoistureSensor for IdfSoil {
     fn read_moisture(&mut self) -> f32 {
-        let raw = self.channel.read_raw().unwrap_or(MOISTURE_RAW_DRY);
-        let raw = raw.clamp(MOISTURE_RAW_WET, MOISTURE_RAW_DRY);
-        let ratio =
-            (MOISTURE_RAW_DRY - raw) as f32 / (MOISTURE_RAW_DRY - MOISTURE_RAW_WET) as f32;
+        // 8 次采样平均，抑制 ADC 抖动
+        let mut sum: u32 = 0;
+        let mut ok_n: u32 = 0;
+        for _ in 0..8 {
+            if let Ok(r) = self.channel.read_raw() {
+                sum += r as u32;
+                ok_n += 1;
+            }
+        }
+        let dry = self.cal.raw_dry.load(Ordering::Relaxed);
+        let wet = self.cal.raw_wet.load(Ordering::Relaxed);
+        let raw = if ok_n > 0 { (sum / ok_n) as u16 } else { 0 };
+        self.cal.last_raw.store(raw, Ordering::Relaxed);
+        // 探头防呆：悬空/短路（raw < 300 或 > 4000）视为异常，返回 1.0 禁止自动误抽水
+        if !(SOIL_RAW_MIN_VALID..=SOIL_RAW_MAX_VALID).contains(&raw) {
+            self.cal.probe_ok.store(false, Ordering::Relaxed);
+            return 1.0;
+        }
+        self.cal.probe_ok.store(true, Ordering::Relaxed);
+        if dry <= wet {
+            return 0.0;
+        }
+        let clamped = raw.clamp(wet, dry);
+        let ratio = (dry - clamped) as f32 / (dry - wet) as f32;
         ratio.clamp(0.0, 1.0)
+    }
+}
+
+struct SharedSoil {
+    inner: Arc<Mutex<IdfSoil>>,
+}
+
+impl SoilMoistureSensor for SharedSoil {
+    fn read_moisture(&mut self) -> f32 {
+        self.inner.lock().unwrap().read_moisture()
     }
 }
 
@@ -141,7 +474,11 @@ struct IdfWater {
 impl WaterLevelSensor for IdfWater {
     fn read_level(&mut self) -> WaterLevel {
         // 高电平 = 水位正常；低电平 = 缺水
-        if self.pin.is_high() { WaterLevel::Normal } else { WaterLevel::Low }
+        if self.pin.is_high() {
+            WaterLevel::Normal
+        } else {
+            WaterLevel::Low
+        }
     }
 }
 
@@ -149,25 +486,217 @@ struct IdfPump {
     pin: PinDriver<'static, Gpio26, InputOutput>,
 }
 
-/// 电池电压监测：GPIO39（VN），BAT+ 经 100k/100k 分压。
+/// 18650 真实非线性放电曲线（3.25V 软关机对齐 0%，4.15V 对齐 100%）+ 充电虚高补偿。
+fn voltage_to_pct(v: f32, state: ChargeState) -> u8 {
+    if state == ChargeState::Full {
+        return 100;
+    }
+    let eff_v = if state == ChargeState::Charging {
+        // 轻度充电补偿（-0.02V）：兼容弱光太阳能与 Type-C，避免黄昏切态时百分比跳变过大
+        v - 0.02
+    } else {
+        v
+    };
+    const PTS: [(f32, f32); 8] = [
+        (3.25, 0.0),
+        (3.40, 8.0),
+        (3.55, 20.0),
+        (3.70, 40.0),
+        (3.85, 62.0),
+        (4.00, 82.0),
+        (4.10, 94.0),
+        (4.15, 100.0),
+    ];
+    let pct = if eff_v <= PTS[0].0 {
+        0.0
+    } else if eff_v >= PTS[PTS.len() - 1].0 {
+        100.0
+    } else {
+        let mut out = 0.0;
+        for w in PTS.windows(2) {
+            let (v0, p0) = w[0];
+            let (v1, p1) = w[1];
+            if eff_v >= v0 && eff_v <= v1 {
+                out = p0 + (eff_v - v0) / (v1 - v0) * (p1 - p0);
+                break;
+            }
+        }
+        out
+    };
+    let u = pct.round().clamp(0.0, 100.0) as u8;
+    if state == ChargeState::Charging {
+        // 真正充满由 DONE 硬件信号确认，充电中封顶 99% 防抢跑
+        u.min(99)
+    } else {
+        u
+    }
+}
+
+/// 电池电压监测：主板 J6 (GPIO39 接 J12.V_BAT 二次分压, ×2.987) 优先，兼容 J10 Pin12 (GPIO36/VP, ×1.47)。
 struct IdfBattery {
-    channel: AdcChannelDriver<'static, esp_idf_svc::hal::gpio::Gpio39, Arc<AdcDriver<'static, ADC1>>>,
+    ch_j6: AdcChannelDriver<'static, esp_idf_svc::hal::gpio::Gpio39, Arc<AdcDriver<'static, ADC1>>>,
+    ch_j12: AdcChannelDriver<'static, esp_idf_svc::hal::gpio::Gpio36, Arc<AdcDriver<'static, ADC1>>>,
 }
 
 impl IdfBattery {
-    /// 返回 (电池电压 V, 电量百分比)。未接线（悬空/短路）返回 None。
-    fn read(&mut self) -> Option<(f32, u8)> {
-        // 多次采样取均值，滤掉开关噪声
-        let mut sum_mv: u32 = 0;
+    /// 返回 (电池电压 V, 来源 "J6"/"J12")。未接线（两路均 <1.0V）返回 None。
+    fn read(&mut self) -> Option<(f32, &'static str)> {
+        let mut sum_j6: u32 = 0;
+        let mut ok_j6: u32 = 0;
         for _ in 0..8 {
-            sum_mv += self.channel.read().ok()? as u32;
+            if let Ok(mv) = self.ch_j6.read() {
+                sum_j6 += mv as u32;
+                ok_j6 += 1;
+            }
         }
-        let v = sum_mv as f32 / 8.0 / 1000.0 * BATTERY_DIVIDER;
-        if v < BATTERY_NOT_WIRED_V {
-            return None; // 分压没接，悬空脚
+        if ok_j6 > 0 {
+            let v = sum_j6 as f32 / ok_j6 as f32 / 1000.0 * BATTERY_DIVIDER_J6;
+            if v >= BATTERY_NOT_WIRED_V {
+                return Some((v, "J6"));
+            }
         }
-        let pct = ((v - 3.0) / (4.2 - 3.0) * 100.0).clamp(0.0, 100.0) as u8;
-        Some((v, pct))
+        let mut sum_j12: u32 = 0;
+        let mut ok_j12: u32 = 0;
+        for _ in 0..8 {
+            if let Ok(mv) = self.ch_j12.read() {
+                sum_j12 += mv as u32;
+                ok_j12 += 1;
+            }
+        }
+        if ok_j12 > 0 {
+            let v = sum_j12 as f32 / ok_j12 as f32 / 1000.0 * BATTERY_DIVIDER_J12;
+            if v >= BATTERY_NOT_WIRED_V {
+                return Some((v, "J12"));
+            }
+        }
+        None
+    }
+}
+
+/// 电池滑动平均滤波 + 充放电状态自动识别（支持 Seengreat J12 CHRG/DONE 硬件检测 + 纯软件趋势回退）。
+struct BatteryTracker {
+    smooth: VecDeque<f32>,
+    history: VecDeque<(u64, f32)>,
+    state: ChargeState,
+    blank_until_s: u64,
+    peak_v: f32,
+    last_rise_s: u64,
+}
+
+impl BatteryTracker {
+    fn new() -> Self {
+        Self {
+            smooth: VecDeque::with_capacity(8),
+            history: VecDeque::with_capacity(160),
+            state: ChargeState::Discharging,
+            blank_until_s: 0,
+            peak_v: 0.0,
+            last_rise_s: 0,
+        }
+    }
+
+    /// 停泵或息屏后调用：清空电压窗口并屏蔽趋势判定 `secs` 秒，彻底屏蔽负载卸载回弹。
+    fn blank(&mut self, now_s: u64, secs: u64) {
+        self.history.clear();
+        self.blank_until_s = self.blank_until_s.max(now_s + secs);
+    }
+
+    /// `hw_state`: Some(ChargeState) 表示已启用 IO34(CHRG)/IO35(DONE) 硬件精确检测。
+    fn update(
+        &mut self,
+        now_s: u64,
+        raw: Option<(f32, &'static str)>,
+        hw_state: Option<ChargeState>,
+    ) -> (Option<(f32, u8)>, ChargeState, &'static str) {
+        let (v_avg_opt, src) = match raw {
+            Some((raw_v, src)) => {
+                if self.smooth.len() >= 8 {
+                    self.smooth.pop_front();
+                }
+                self.smooth.push_back(raw_v);
+                let v_avg = self.smooth.iter().sum::<f32>() / self.smooth.len() as f32;
+                (Some(v_avg), src)
+            }
+            None => (None, "none"),
+        };
+
+        if let Some(st) = hw_state {
+            self.state = st;
+            let bat = v_avg_opt.map(|v| (v, voltage_to_pct(v, self.state)));
+            return (bat, self.state, src);
+        }
+
+        let Some(v_avg) = v_avg_opt else {
+            self.state = ChargeState::Discharging;
+            return (None, ChargeState::Discharging, "none");
+        };
+
+        // 卸载回弹屏蔽期内只更新滤波值，不写入趋势历史
+        if now_s < self.blank_until_s {
+            let pct = voltage_to_pct(v_avg, self.state);
+            return (Some((v_avg, pct)), self.state, src);
+        }
+
+        self.history.push_back((now_s, v_avg));
+        while let Some(&(ts, _)) = self.history.front() {
+            if now_s.saturating_sub(ts) > 300 {
+                self.history.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let mut min_v = v_avg;
+        let mut max_v = v_avg;
+        for &(_, hv) in &self.history {
+            if hv < min_v {
+                min_v = hv;
+            }
+            if hv > max_v {
+                max_v = hv;
+            }
+        }
+
+        match self.state {
+            ChargeState::Discharging => {
+                if v_avg >= 4.16 {
+                    self.state = ChargeState::Full;
+                    self.peak_v = v_avg;
+                    self.last_rise_s = now_s;
+                } else if (v_avg - min_v) >= 0.030 && (max_v - v_avg) <= 0.005 {
+                    self.state = ChargeState::Charging;
+                    self.peak_v = v_avg;
+                    self.last_rise_s = now_s;
+                }
+            }
+            ChargeState::Charging => {
+                if v_avg >= self.peak_v + 0.004 {
+                    self.peak_v = v_avg;
+                    self.last_rise_s = now_s;
+                }
+                if (self.peak_v - v_avg) >= 0.015 {
+                    self.state = ChargeState::Discharging;
+                    self.history.clear();
+                } else if v_avg >= BATTERY_FULL_V
+                    && now_s.saturating_sub(self.last_rise_s) >= 120
+                {
+                    self.state = ChargeState::Full;
+                } else if v_avg < 4.14 && now_s.saturating_sub(self.last_rise_s) >= 600 {
+                    // 连续 10 分钟电压未再创新高：视为假充电/已拔线，自动退出防锁死亮屏
+                    self.state = ChargeState::Discharging;
+                    self.history.clear();
+                }
+            }
+            ChargeState::Full => {
+                if (self.peak_v - v_avg) >= 0.015 || v_avg < 4.08 {
+                    self.state = ChargeState::Discharging;
+                    self.history.clear();
+                }
+            }
+        }
+
+        let pct = voltage_to_pct(v_avg, self.state);
+        (Some((v_avg, pct)), self.state, src)
     }
 }
 
@@ -185,20 +714,16 @@ impl Pump for IdfPump {
 }
 
 // ---------------------------------------------------------------------------
-// 水泵手动控制：网页/串口切换模式，主循环据此决定谁驱动泵
+// 水泵手动控制
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum PumpMode {
-    /// 自动浇花状态机控制（默认）
     Auto,
-    /// 手动强制开（低水位时拒绝，保护泵）
     ManualOn,
-    /// 手动强制关
     ManualOff,
 }
 
-/// 泵的共享包装：控制器（自动）与主循环（手动）都能安全驱动。
 struct SharedPump {
     inner: Arc<Mutex<IdfPump>>,
 }
@@ -213,9 +738,7 @@ impl Pump for SharedPump {
 }
 
 // ---------------------------------------------------------------------------
-// 存储：NVS 版（深度睡眠唤醒等同重启，每日计数必须落盘才不丢）。
-// 键：daily_count / day_start_s / last_water_s（均为 u64 秒）。
-// 与 WiFi 驱动共用默认 NVS 分区，但用独立 namespace "watering"，互不干扰。
+// NVS 持久化存储
 // ---------------------------------------------------------------------------
 
 struct NvsStorage {
@@ -232,10 +755,8 @@ impl NvsStorage {
 
 impl NonVolatileStorage for NvsStorage {
     fn load(&self) -> PersistedState {
-        // 读失败（键不存在等）按 0 处理：首次上电即全新一天
         let daily_count = self.nvs.get_u64("daily_count").ok().flatten().unwrap_or(0) as u32;
         let day_start_s = self.nvs.get_u64("day_start_s").ok().flatten().unwrap_or(0);
-        // 0 视为"从未浇过"（epoch 起点不可能真的浇过水）
         let last_water_s = self.nvs.get_u64("last_water_s").ok().flatten().unwrap_or(0);
         PersistedState {
             daily_count,
@@ -246,7 +767,6 @@ impl NonVolatileStorage for NvsStorage {
 
     fn save(&mut self, state: &PersistedState) {
         let last_s = state.last_water_time.map(|t| t.as_secs()).unwrap_or(0);
-        // 只在停泵/跨天等低频时机调用，NVS 写磨损可忽略；失败仅告警不中断
         let r = self
             .nvs
             .set_u64("daily_count", state.daily_count as u64)
@@ -258,16 +778,28 @@ impl NonVolatileStorage for NvsStorage {
     }
 }
 
+fn apply_wifi_ps(modem_sleep: bool, logs: &LogRing) {
+    let ps = if modem_sleep {
+        esp_idf_svc::sys::wifi_ps_type_t_WIFI_PS_MIN_MODEM
+    } else {
+        esp_idf_svc::sys::wifi_ps_type_t_WIFI_PS_NONE
+    };
+    unsafe {
+        esp_idf_svc::sys::esp_wifi_set_ps(ps);
+    }
+    logs.push(format!(
+        "[wifi] power save = {}",
+        if modem_sleep { "MIN_MODEM (省电)" } else { "NONE (全速)" }
+    ));
+}
+
 // ---------------------------------------------------------------------------
-// 入口
+// 串口控制台
 // ---------------------------------------------------------------------------
 
-/// 串口控制台：`ota <url>` 触发升级 / `status` 查看快照 / `reboot` 重启
-/// / `pump on|off|auto` 水泵手动控制。
-/// 为无法路由到设备 LAN IP 的环境提供本地控制通道。
-fn console_task(state: Arc<Mutex<Snapshot>>, manual: Arc<Mutex<PumpMode>>) {
+fn console_task(state: Arc<Mutex<Snapshot>>, manual: Arc<Mutex<PumpMode>>, logs: LogRing) {
     use std::io::Read;
-    println!("[console] commands: ota <url> | status | pump on/off/auto | reboot");
+    logs.push("[console] commands: ota <url> | status | pump on/off/auto | reboot");
     let mut stdin = std::io::stdin();
     let mut line: Vec<u8> = Vec::new();
     let mut byte = [0u8; 1];
@@ -275,7 +807,7 @@ fn console_task(state: Arc<Mutex<Snapshot>>, manual: Arc<Mutex<PumpMode>>) {
         match stdin.read(&mut byte) {
             Ok(1) => {
                 if byte[0] == b'\r' {
-                    continue; // CR 忽略，等 LF
+                    continue;
                 }
                 if byte[0] == b'\n' {
                     let cmd = String::from_utf8_lossy(&line).trim().to_string();
@@ -283,19 +815,18 @@ fn console_task(state: Arc<Mutex<Snapshot>>, manual: Arc<Mutex<PumpMode>>) {
                     if cmd.is_empty() {
                         continue;
                     }
-                    println!("[console] cmd: {cmd}");
+                    logs.push(format!("[console] cmd: {cmd}"));
                     if let Some(url) = cmd.strip_prefix("ota ") {
                         match ota_update::update_from_url(url, |done, total| {
-                            // 串口无 UI，仅每 64KB 打一行进度
                             if total == 0 || done % (64 * 1024) < 4096 {
                                 println!("[console] ota {done}/{total} bytes");
                             }
                         }) {
                             Ok(()) => {
-                                println!("[console] OTA ok, rebooting into new image");
+                                logs.push("[console] OTA ok, rebooting");
                                 unsafe { esp_idf_svc::sys::esp_restart() };
                             }
-                            Err(e) => println!("[console] OTA failed: {e:#}"),
+                            Err(e) => logs.push(format!("[console] OTA failed: {e:#}")),
                         }
                     } else if cmd == "status" {
                         let s = state.lock().unwrap();
@@ -304,18 +835,10 @@ fn console_task(state: Arc<Mutex<Snapshot>>, manual: Arc<Mutex<PumpMode>>) {
                             _ => "n/a".to_string(),
                         };
                         println!(
-                            "[console] v{VERSION} wifi={} ip={} city={} weather={} moisture={:.2} state={} count={}/{} battery={} uptime={}s",
-                            s.wifi_ok, s.ip, s.city, s.weather_desc, s.moisture,
-                            s.state, s.daily_count, s.daily_limit, bat, s.uptime_s
+                            "[console] v{VERSION} wifi={} ip={} moisture={:.2}(raw={}) dry/wet={}/{} state={} count={}/{} bat={} sleep={}/{}s uptime={}s",
+                            s.wifi_ok, s.ip, s.moisture, s.moisture_raw, s.raw_dry, s.raw_wet,
+                            s.state, s.daily_count, s.daily_limit, bat, s.sleep_enabled, s.sleep_secs, s.uptime_s
                         );
-                    } else if let Some(url) = cmd.strip_prefix("fetch ") {
-                        match weather::fetch_url(url.trim()) {
-                            Ok((code, body)) => println!(
-                                "[console] fetch -> HTTP {} body: {}",
-                                code, &body.chars().take(200).collect::<String>()
-                            ),
-                            Err(e) => println!("[console] fetch failed: {e:#}"),
-                        }
                     } else if cmd == "reboot" {
                         unsafe { esp_idf_svc::sys::esp_restart() };
                     } else if let Some(mode) = cmd.strip_prefix("pump ") {
@@ -328,26 +851,23 @@ fn console_task(state: Arc<Mutex<Snapshot>>, manual: Arc<Mutex<PumpMode>>) {
                                 continue;
                             }
                         };
-                        // 低水位时拒绝手动开水，保护水泵
-                        if new_mode == PumpMode::ManualOn
-                            && state.lock().unwrap().level == "Low"
-                        {
-                            println!("[console] pump ON denied: water level Low");
+                        if new_mode == PumpMode::ManualOn && state.lock().unwrap().level == "Low" {
+                            logs.push("[console] pump ON denied: water level Low");
                         } else {
                             *manual.lock().unwrap() = new_mode;
-                            println!("[console] pump mode -> {mode}");
+                            logs.push(format!("[console] pump mode -> {mode}"));
                         }
                     } else {
-                        println!("[console] unknown command (try: ota <url> | fetch <url> | status | pump on/off/auto | reboot)");
+                        println!("[console] unknown command");
                     }
                 } else {
                     line.push(byte[0]);
                     if line.len() > 256 {
-                        line.clear(); // 超长行丢弃
+                        line.clear();
                     }
                 }
             }
-            _ => thread::sleep(Duration::from_millis(100)), // EOF/错误：稍后再试
+            _ => thread::sleep(Duration::from_millis(100)),
         }
     }
 }
@@ -355,25 +875,73 @@ fn console_task(state: Arc<Mutex<Snapshot>>, manual: Arc<Mutex<PumpMode>>) {
 fn main() -> Result<()> {
     let boot_instant = Instant::now();
     esp_idf_svc::sys::link_patches();
-    println!("[boot] watering firmware v{VERSION} (esp-idf-svc, mint edition)");
-    // 唤醒原因：深度睡眠定时唤醒应为 DeepSleep/Timer，首次上电为 PowerOn
+    let logs = LogRing::new(boot_instant);
+
     let reason = unsafe { esp_idf_svc::sys::esp_reset_reason() };
     let wakeup = unsafe { esp_idf_svc::sys::esp_sleep_get_wakeup_cause() };
-    println!("[boot] reset_reason={reason:?} wakeup_cause={wakeup:?}");
+    let is_timer_wake = wakeup == esp_idf_svc::sys::esp_sleep_source_t_ESP_SLEEP_WAKEUP_TIMER;
+    let reason_str = format!("rst={reason:?}, wake={wakeup:?}");
+    logs.push(format!(
+        "[boot] watering firmware v{VERSION} ({reason_str})"
+    ));
 
-    // OTA 回滚保护：若当前运行在 OTA 槽，标记有效（新固件能跑到这里就算启动成功）
+    // OTA 回滚保护：若当前运行在 OTA 槽，标记有效
     let mut ota = esp_idf_svc::ota::EspOta::new()?;
     let slot = ota.get_running_slot()?;
-    println!("[ota] running from slot '{}'", slot.label);
-    if slot.label.starts_with("ota_") {
-        ota.mark_running_slot_valid()?;
-        println!("[ota] slot marked valid (rollback disabled)");
+    let slot_label = slot.label.to_string();
+    logs.push(format!("[ota] running from slot '{slot_label}'"));
+    if slot_label.starts_with("ota_") {
+        match ota.mark_running_slot_valid() {
+            Ok(()) => logs.push("[ota] slot marked valid (rollback disabled)"),
+            Err(e) => logs.push(format!("[ota] mark valid skipped ({e})")),
+        }
     }
-    // EspOta 是进程级单例，必须释放，否则后续 console/web 触发 OTA 时无法再创建
     drop(ota);
 
-    // 默认 NVS 分区（单例）：浇花计数持久化与 WiFi 驱动共用，先 take 再 clone 分发
     let nvs_partition = EspDefaultNvsPartition::take().context("take default nvs partition")?;
+
+    // 从 NVS 读取用户可配置参数
+    let (
+        mut pump_dur,
+        init_raw_dry,
+        init_raw_wet,
+        mut sleep_enabled,
+        mut sleep_secs,
+        mut awake_secs,
+        mut modem_sleep,
+        mut vin_gpio,
+        mut oled_mode,
+    ) = {
+        let nvs = EspNvs::new(nvs_partition.clone(), "watering", true)?;
+        (
+            nvs.get_u64("pump_dur").ok().flatten().unwrap_or(30),
+            nvs.get_u64("raw_dry")
+                .ok()
+                .flatten()
+                .unwrap_or(DEFAULT_MOISTURE_RAW_DRY as u64) as u16,
+            nvs.get_u64("raw_wet")
+                .ok()
+                .flatten()
+                .unwrap_or(DEFAULT_MOISTURE_RAW_WET as u64) as u16,
+            nvs.get_u64("sleep_en").ok().flatten().unwrap_or(0) != 0,
+            nvs.get_u64("sleep_s")
+                .ok()
+                .flatten()
+                .unwrap_or(DEFAULT_SLEEP_SECS)
+                .clamp(30, 86400),
+            nvs.get_u64("awake_s")
+                .ok()
+                .flatten()
+                .unwrap_or(DEFAULT_AWAKE_WINDOW_SECS)
+                .clamp(10, 3600),
+            nvs.get_u64("modem_ps").ok().flatten().unwrap_or(1) != 0,
+            nvs.get_u64("vin_gpio").ok().flatten().unwrap_or(1) != 0,
+            nvs.get_u64("oled_mode").ok().flatten().unwrap_or(0) as u8 & 3,
+        )
+    };
+    logs.push(format!(
+        "[cfg] dur={pump_dur}s dry={init_raw_dry} wet={init_raw_wet} sleep={sleep_enabled}({sleep_secs}s/wake {awake_secs}s) modem_ps={modem_sleep} vin_gpio={vin_gpio} oled_mode={oled_mode}"
+    ));
 
     let peripherals = Peripherals::take()?;
 
@@ -382,11 +950,18 @@ fn main() -> Result<()> {
     let chan_cfg = AdcChannelConfig {
         attenuation: adc_atten_t_ADC_ATTEN_DB_11, // 量程约 0~3.1V
         resolution: Resolution::Resolution12Bit,
-        calibration: Calibration::None,
+        calibration: Calibration::Line, // 启用芯片出厂 eFuse 线性校准
     };
-    let soil = IdfSoil {
+    let soil_cal = Arc::new(SoilCal {
+        raw_dry: AtomicU16::new(init_raw_dry),
+        raw_wet: AtomicU16::new(init_raw_wet),
+        last_raw: AtomicU16::new(0),
+        probe_ok: AtomicBool::new(true),
+    });
+    let soil_shared = Arc::new(Mutex::new(IdfSoil {
         channel: AdcChannelDriver::new(adc.clone(), peripherals.pins.gpio33, &chan_cfg)?,
-    };
+        cal: soil_cal.clone(),
+    }));
     let water = IdfWater {
         pin: {
             let mut p = PinDriver::input(peripherals.pins.gpio25)?;
@@ -394,59 +969,93 @@ fn main() -> Result<()> {
             p
         },
     };
-    let pump = IdfPump {
+    let mut pump = IdfPump {
         pin: PinDriver::input_output(peripherals.pins.gpio26)?,
     };
-    // 泵共享：自动状态机与手动控制（网页/串口）都经由同一把锁驱动
+    pump.set_on(false);
     let pump_shared = Arc::new(Mutex::new(pump));
-    // 水泵控制模式：默认自动浇花，网页/串口可切手动
     let pump_mode = Arc::new(Mutex::new(PumpMode::Auto));
     let mut battery = IdfBattery {
-        channel: AdcChannelDriver::new(adc, peripherals.pins.gpio39, &chan_cfg)?,
+        ch_j6: AdcChannelDriver::new(adc.clone(), peripherals.pins.gpio39, &chan_cfg)?,
+        ch_j12: AdcChannelDriver::new(adc, peripherals.pins.gpio36, &chan_cfg)?,
     };
-    println!(
-        "[boot] battery monitor on GPIO39: {}",
-        match battery.read() {
-            Some((v, pct)) => format!("{v:.2}V ({pct}%)"),
-            None => "not wired".to_string(),
-        }
-    );
+    // 亮屏触发按键：板载 BOOT(GPIO0) 与 扩展口 J10 的 IO4（均内部上拉，低电平触发）
+    let mut btn_boot = PinDriver::input(peripherals.pins.gpio0)?;
+    btn_boot.set_pull(Pull::Up)?;
+    let mut btn_ext = PinDriver::input(peripherals.pins.gpio4)?;
+    btn_ext.set_pull(Pull::Up)?;
+    // Seengreat Solar Energy Manager C 硬件充/满电检测脚：
+    //   J10 Pin 13 (GPIO34) ← J12 CHRG；J10 Pin 14 (GPIO35) ← J12 DONE
+    //   官方原理图真值表：CHRG=LOW & DONE=HIGH => 充电中；CHRG=HIGH & DONE=LOW => 真实充满；同低/同高 => 放电中
+    let pin_chrg = PinDriver::input(peripherals.pins.gpio34)?;
+    let pin_done = PinDriver::input(peripherals.pins.gpio35)?;
+    let mut batt_tracker = BatteryTracker::new();
+    let boot_bat_raw = battery.read();
+    let boot_bat = boot_bat_raw.map(|(v, _)| (v, voltage_to_pct(v, ChargeState::Discharging)));
+    logs.push(format!(
+        "[boot] battery: {} | CHRG(IO34)={} DONE(IO35)={}",
+        match boot_bat_raw {
+            Some((v, src)) => format!("{v:.2}V ({}%, src={src})", voltage_to_pct(v, ChargeState::Discharging)),
+            None => "not wired (J6/IO39 & J10/IO36)".to_string(),
+        },
+        if pin_chrg.is_high() { "H" } else { "L" },
+        if pin_done.is_high() { "H" } else { "L" },
+    ));
 
-    // —— OLED（可选）——
+    // —— OLED（可选；杜邦线场景用 100kHz + 内部上拉，杜绝 400kHz 误码导致黑屏/画面上下错位）——
     let mut i2c = I2cDriver::new(
         peripherals.i2c0,
         peripherals.pins.gpio21,
         peripherals.pins.gpio22,
-        &I2cConfig::new().baudrate(400.kHz().into()),
+        &I2cConfig::new()
+            .baudrate(100.kHz().into())
+            .sda_enable_pullup(true)
+            .scl_enable_pullup(true),
     )?;
-    // I2C 总线扫描（地址探测：START+地址+STOP）。现场诊断接线/地址问题：
-    // 正常应打出 "[i2c] device found at 0x3C"；一行都不打 = 总线上没认到任何设备。
     for addr in 1u8..=0x7E {
         if i2c.write(addr, &[], BLOCK).is_ok() {
-            println!("[i2c] device found at 0x{addr:02X}");
+            logs.push(format!("[i2c] device found at 0x{addr:02X}"));
         }
     }
-    let mut oled = display::init(i2c);
-    println!(
-        "[boot] OLED {}",
-        if oled.is_some() { "ready" } else { "not found (serial only)" }
-    );
+    let mut oled = display::init(i2c, oled_mode);
+    logs.push(format!(
+        "[boot] OLED {} (mode={oled_mode})",
+        if oled.is_some() { "ready" } else { "not found" }
+    ));
 
-    // —— WiFi（凭据未配置则跳过全部联网功能）——
+    // —— 共享快照 & 远程配置队列 ——
     let state = Arc::new(Mutex::new(Snapshot {
         version: VERSION,
+        ota_slot: slot_label,
+        reset_reason: reason_str,
+        pump_duration_s: pump_dur,
+        raw_dry: init_raw_dry,
+        raw_wet: init_raw_wet,
+        probe_ok: true,
+        charge_state: ChargeState::Discharging.as_str().to_string(),
+        vin_gpio,
+        oled_mode,
+        sleep_enabled,
+        sleep_secs,
+        awake_secs,
+        modem_sleep,
         ..Default::default()
     }));
+    let cfg_update = Arc::new(Mutex::new(ConfigUpdate::default()));
+
+    // —— WiFi ——
     let mut wifi_ok = false;
     let mut wifi_handle: Option<BlockingWifi<EspWifi<'static>>> = None;
     let mut last_reconnect = Instant::now();
+    let mut _sntp = None;
+    let mut weather_coords: Option<(f64, f64, String)> = None;
+    let mut last_weather_fetch: Option<Instant> = None;
     if let (Some(ssid), Some(pass)) = (WIFI_SSID, WIFI_PASS) {
-        // NVS 分区由 main 统一 take 后传入（分区是单例，wifi.rs 里不可再 take）
         match wifi::connect(peripherals.modem, ssid, pass, nvs_partition.clone()) {
             Ok(w) => {
                 let info = w.wifi().sta_netif().get_ip_info()?;
                 let ip = format!("{}", info.ip);
-                println!("[wifi] connected to '{ssid}', ip {ip}");
+                logs.push(format!("[wifi] connected to '{ssid}', ip {ip}"));
                 {
                     let mut s = state.lock().unwrap();
                     s.ip = ip;
@@ -454,102 +1063,169 @@ fn main() -> Result<()> {
                 }
                 wifi_ok = true;
                 wifi_handle = Some(w);
-                // 关闭 WiFi 省电模式：保证网页/OTA 响应及时（醒着窗口内功耗不敏感）
-                unsafe {
-                    esp_idf_svc::sys::esp_wifi_set_ps(
-                        esp_idf_svc::sys::wifi_ps_type_t_WIFI_PS_NONE,
-                    );
+                apply_wifi_ps(modem_sleep, &logs);
+
+                // NTP 对时：ESP32 深睡期间 RTC 持续走时，若系统时间已有效则跳过阻塞等待（省 3~6s 射频功耗）
+                let cur_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or(Duration::ZERO)
+                    .as_secs();
+                let is_timer_wake = wakeup == esp_idf_svc::sys::esp_sleep_source_t_ESP_SLEEP_WAKEUP_TIMER;
+                if cur_unix < 1_700_000_000 || !is_timer_wake {
+                    match esp_idf_svc::sntp::EspSntp::new(&esp_idf_svc::sntp::SntpConf {
+                        servers: ["ntp.aliyun.com", "ntp.tencent.com", "cn.pool.ntp.org"],
+                        ..Default::default()
+                    }) {
+                        Ok(sntp) => {
+                            let deadline = Instant::now() + Duration::from_secs(10);
+                            loop {
+                                if sntp.get_sync_status()
+                                    == esp_idf_svc::sntp::SyncStatus::Completed
+                                {
+                                    logs.push("[time] NTP synced");
+                                    break;
+                                }
+                                if Instant::now() > deadline {
+                                    logs.push("[time] NTP sync timeout (10s)");
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(400));
+                            }
+                            _sntp = Some(sntp);
+                        }
+                        Err(e) => logs.push(format!("[time] sntp init failed: {e}")),
+                    }
+                } else {
+                    logs.push("[time] RTC valid across deep sleep (NTP skipped)");
                 }
 
-                // NTP 对时（国内源，轮询同步状态，最多等 15 秒）。
-                // 深度睡眠唤醒后必须重新对时：控制器的日界/浇水间隔
-                // 判断都依赖 NTP 校准后的绝对时间。
-                match esp_idf_svc::sntp::EspSntp::new(&esp_idf_svc::sntp::SntpConf {
-                    servers: ["ntp.aliyun.com", "ntp.tencent.com", "cn.pool.ntp.org"],
-                    ..Default::default()
-                }) {
-                    Ok(sntp) => {
-                        let deadline = Instant::now() + Duration::from_secs(15);
-                        loop {
-                            if sntp.get_sync_status()
-                                == esp_idf_svc::sntp::SyncStatus::Completed
-                            {
-                                println!("[time] synced: {:?}", std::time::SystemTime::now());
-                                break;
+                // 拉取天气：仅冷启动/常驻模式拉取，深睡定时唤醒跳过以省电（省 5~10s 联网功耗）
+                if !is_timer_wake {
+                    match weather::locate() {
+                        Ok(l) => {
+                            state.lock().unwrap().city = l.city.clone();
+                            weather_coords = Some((l.lat, l.lon, l.city.clone()));
+                            match weather::fetch(l.lat, l.lon) {
+                                Ok(w) => {
+                                    logs.push(format!(
+                                        "[weather] {} {} {:.0}C rain={:.1}mm",
+                                        l.city, w.desc, w.temp_c, w.rain_mm
+                                    ));
+                                    let mut s = state.lock().unwrap();
+                                    s.weather_desc = w.desc;
+                                    s.temp_c = Some(w.temp_c);
+                                    s.rain_mm = Some(w.rain_mm);
+                                    last_weather_fetch = Some(Instant::now());
+                                }
+                                Err(e) => logs.push(format!("[weather] fetch failed: {e:#}")),
                             }
-                            if Instant::now() > deadline {
-                                println!("[time] sync timeout (15s)");
-                                break;
-                            }
-                            thread::sleep(Duration::from_millis(500));
                         }
-                        keep_alive(sntp); // 保持存活，窗口内后台持续对时
+                        Err(e) => logs.push(format!("[geo] locate failed: {e:#}")),
                     }
-                    Err(e) => println!("[time] sntp init failed: {e}"),
-                }
-
-                // 天气：本唤醒窗口内同步拉取一次（IP 定位 → Open-Meteo）。
-                // 不再驻留后台 30 分钟刷新线程——深度睡眠下进程直接断电，
-                // 线程既等不到下一轮刷新，还可能在入睡时持锁睡死。
-                match weather::locate() {
-                    Ok(l) => {
-                        println!("[geo] {} ({:.3},{:.3})", l.city, l.lat, l.lon);
-                        state.lock().unwrap().city = l.city.clone();
-                        match weather::fetch(l.lat, l.lon) {
-                            Ok(w) => {
-                                println!(
-                                    "[weather] {} {:.0}°C 降水 {:.1}mm (code {})",
-                                    w.desc, w.temp_c, w.rain_mm, w.code
-                                );
-                                let mut s = state.lock().unwrap();
-                                s.weather_desc = w.desc;
-                                s.temp_c = Some(w.temp_c);
-                                s.rain_mm = Some(w.rain_mm);
-                            }
-                            Err(e) => println!("[weather] failed: {e:#}"),
-                        }
-                    }
-                    Err(e) => println!("[geo] locate failed: {e:#}"),
                 }
             }
-            Err(e) => println!("[wifi] connect failed: {e:#} (serial-only mode)"),
+            Err(e) => logs.push(format!("[wifi] connect failed: {e:#}")),
         }
     } else {
-        println!("[wifi] no credentials (set WIFI_SSID/WIFI_PASS at build), serial-only mode");
+        logs.push("[wifi] no credentials, serial-only mode");
     }
 
     // —— 设备网页 ——
-    // 必须在 if 外声明持有：EspHttpServer 被 drop 时会停止 httpd
-    // （此前声明在 if 块内，出了块服务就被销毁，网页从未真正监听）
     let mut _web_server = None;
+    let ota_progress = Arc::new(Mutex::new(web::OtaProgress::default()));
     if wifi_ok {
-        let ota_progress = Arc::new(Mutex::new(web::OtaProgress::default()));
         _web_server = Some(
-            web::start(state.clone(), ota_progress, pump_mode.clone())
-                .context("start web server")?,
+            web::start(
+                state.clone(),
+                ota_progress.clone(),
+                pump_mode.clone(),
+                cfg_update.clone(),
+                logs.clone(),
+            )
+            .context("start web server")?,
         );
-        println!("[web] status page on http://{}:8080/", state.lock().unwrap().ip);
+        logs.push(format!(
+            "[web] ready on http://{}:8080/",
+            state.lock().unwrap().ip
+        ));
     }
 
-    // —— 串口控制台（本地运维通道，不依赖局域网路由）——
+    // —— MQTT（非阻塞 + QoS1 PUBACK 确认 + 断网缓存补报）——
+    let mut mqtt_client = None;
+    let mqtt_connected = Arc::new(AtomicBool::new(false));
+    let mqtt_acked_ids: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut pending_samples = load_pending_samples(&nvs_partition);
+    if !pending_samples.is_empty() {
+        logs.push(format!(
+            "[cache] loaded {} pending offline samples from NVS",
+            pending_samples.len()
+        ));
+    }
+    let mut backfill_inflight: Vec<(u32, usize)> = Vec::new();
+    let mut backfill_started = false;
+    let mut live_pub_ids: Vec<u32> = Vec::new();
+    let mut live_pub_confirmed = false;
+
+    if wifi_ok {
+        let mqtt_cfg = MqttClientConfiguration {
+            client_id: Some("watering_device"),
+            ..Default::default()
+        };
+        match EspMqttClient::new("mqtt://192.168.31.47:1883", &mqtt_cfg) {
+            Ok((mut client, mut conn)) => {
+                let conn_flag = mqtt_connected.clone();
+                let acks = mqtt_acked_ids.clone();
+                std::thread::spawn(move || {
+                    while let Ok(event) = conn.next() {
+                        match event.payload() {
+                            EventPayload::Connected(_) => {
+                                conn_flag.store(true, Ordering::Relaxed);
+                            }
+                            EventPayload::Disconnected => {
+                                conn_flag.store(false, Ordering::Relaxed);
+                            }
+                            EventPayload::Published(msg_id) => {
+                                let mut a = acks.lock().unwrap();
+                                a.push(msg_id);
+                                if a.len() > 128 {
+                                    let drain = a.len() - 128;
+                                    a.drain(0..drain);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+                let cap_json = r#"{"type": "smart_watering", "capabilities": ["moisture_sensor", "water_pump", "battery_monitor"], "commands": {"pump": ["on", "off", "auto"], "set_pump_duration": "number"}}"#;
+                let _ = client.enqueue(
+                    "devices/watering/announce",
+                    QoS::AtMostOnce,
+                    true,
+                    cap_json.as_bytes(),
+                );
+                mqtt_client = Some(client);
+            }
+            Err(e) => logs.push(format!("[mqtt] init failed: {e}")),
+        }
+    }
+
+    // —— 串口控制台 ——
     {
         let st = state.clone();
         let pm = pump_mode.clone();
+        let lg = logs.clone();
         let _ = thread::Builder::new()
             .stack_size(16 * 1024)
-            .spawn(move || console_task(st, pm));
+            .spawn(move || console_task(st, pm, lg));
     }
 
-    // —— 控制器（核心浇花逻辑，与平台无关）——
-    // 时钟用 NTP 校准后的绝对时间，存储用 NVS：深度睡眠重启后
-    // 每日计数/日界/浇水间隔判断都跨唤醒持续有效。
+    // —— 控制器 ——
     let clock = SystemClock;
-    let storage = NvsStorage::new(nvs_partition)?;
-    // 薄荷参数：阈值 0.50（喜湿怕涝），单轮 30s + 渗透等待 3min 少量多次
+    let storage = NvsStorage::new(nvs_partition.clone())?;
     let config = WateringConfig {
         moisture_threshold: 0.50,
         min_watering_interval: Duration::from_secs(60 * 60),
-        max_single_water_time: Duration::from_secs(30),
+        max_single_water_time: Duration::from_secs(pump_dur),
         soak_duration: Duration::from_secs(3 * 60),
         daily_watering_limit: 5,
         day_duration: Duration::from_secs(24 * 60 * 60),
@@ -559,65 +1235,417 @@ fn main() -> Result<()> {
 
     let mut controller = Controller::new(
         clock,
-        soil,
+        SharedSoil {
+            inner: soil_shared.clone(),
+        },
         water,
-        SharedPump { inner: pump_shared.clone() },
+        SharedPump {
+            inner: pump_shared.clone(),
+        },
         storage,
         config,
     );
-    println!(
-        "[boot] controller ready (daily_count restored = {}), awake window {AWAKE_WINDOW_SECS}s",
-        controller.daily_count()
-    );
+    logs.push(format!(
+        "[boot] controller ready (daily_count={}/{})",
+        controller.daily_count(),
+        daily_limit
+    ));
 
-    // —— 醒着窗口内的控制循环 ------
-    let awake_deadline = boot_instant + Duration::from_secs(AWAKE_WINDOW_SECS);
+    // —— 主控制循环 ——
+    let mut awake_deadline = Instant::now() + Duration::from_secs(awake_secs);
+    let mut oled_deadline = Instant::now();
+    // 屏幕默认长关：仅充电中 / 按键(BOOT/IO4) / 网页主动点亮时开启
+    let mut oled_is_on = false;
+    let mut oled_needs_resync = false;
+    let mut last_oled_reassert = Instant::now();
+    let mut hold_awake = false;
     let mut last_status = u64::MAX;
-    loop {
+    let mut last_mqtt_pub: Option<Instant> = None;
+    let mut last_mqtt_sig: Option<(bool, u32, ChargeState, bool, bool, bool, bool, bool)> = None;
+    let mut manual_start_time: Option<Instant> = None;
+    let mut anim_frame: u32 = 0;
+    let mut demo_start: Option<Instant> = None;
+    let mut demo_secs: u64 = DEMO_ANIM_SECS;
+    let mut last_charge_state = ChargeState::Discharging;
+    let mut full_since: Option<Instant> = None;
+    let mut last_bat: Option<(f32, u8)> = boot_bat;
+    let mut batt_low_lock = false;
+    let mut batt_low_logged = false;
+    let mut critical_batt_ticks: u32 = 0;
+    let mut low_batt_shutdown = false;
+    let sleep_target_secs: u64 = loop {
+        // 消费来自网页的远程配置变更
+        let pending = {
+            let mut u = cfg_update.lock().unwrap();
+            std::mem::take(&mut *u)
+        };
+        if let Some(wake) = pending.oled_wake {
+            if let Some(d) = oled.as_mut() {
+                if wake {
+                    oled_deadline = Instant::now() + Duration::from_secs(OLED_TIMEOUT_SECS);
+                    if !oled_is_on {
+                        oled_needs_resync = !display::resync(d, oled_mode);
+                        last_oled_reassert = Instant::now();
+                        oled_is_on = true;
+                        logs.push("[oled] woke by web (30s)");
+                    }
+                } else {
+                    demo_start = None;
+                    let _ = display::set_on(d, false);
+                    oled_is_on = false;
+                    oled_needs_resync = false;
+                    batt_tracker.blank(boot_instant.elapsed().as_secs(), 30);
+                    logs.push("[oled] turned off by web");
+                }
+            }
+        }
+        if let Some(ds) = pending.oled_demo_secs {
+            demo_secs = ds.clamp(5, 120);
+            demo_start = Some(Instant::now());
+            if let Some(d) = oled.as_mut() {
+                if !oled_is_on {
+                    oled_needs_resync = !display::resync(d, oled_mode);
+                    last_oled_reassert = Instant::now();
+                    oled_is_on = true;
+                }
+                logs.push(format!("[oled] charging animation demo ({demo_secs}s)"));
+            }
+        }
+        // 实体按键亮屏：按 ESP32 板载 BOOT 键或 J10 的 IO4 按钮立即亮屏 30 秒，并顺延深睡 60 秒便于操作
+        if btn_boot.is_low() || btn_ext.is_low() {
+            oled_deadline = Instant::now() + Duration::from_secs(OLED_TIMEOUT_SECS);
+            let min_awake = Instant::now() + Duration::from_secs(60);
+            if awake_deadline < min_awake {
+                awake_deadline = min_awake;
+            }
+            if !oled_is_on {
+                if let Some(d) = oled.as_mut() {
+                    oled_needs_resync = !display::resync(d, oled_mode);
+                    last_oled_reassert = Instant::now();
+                    oled_is_on = true;
+                    logs.push("[oled] woke by button (30s)");
+                }
+            }
+        }
+        if pending.pump_duration_s.is_some()
+            || pending.raw_dry.is_some()
+            || pending.raw_wet.is_some()
+            || pending.sleep_enabled.is_some()
+            || pending.sleep_secs.is_some()
+            || pending.awake_secs.is_some()
+            || pending.modem_sleep.is_some()
+            || pending.hold_awake.is_some()
+            || pending.vin_gpio.is_some()
+            || pending.oled_mode.is_some()
+        {
+            let nvs = EspNvs::new(nvs_partition.clone(), "watering", true).ok();
+            if let Some(d) = pending.pump_duration_s {
+                pump_dur = d.clamp(3, 300);
+                controller.config_mut().max_single_water_time = Duration::from_secs(pump_dur);
+                if let Some(ref n) = nvs {
+                    let _ = n.set_u64("pump_dur", pump_dur);
+                }
+                logs.push(format!("[cfg] pump_duration = {pump_dur}s"));
+            }
+            if let Some(dry) = pending.raw_dry {
+                let wet = soil_cal.raw_wet.load(Ordering::Relaxed);
+                if dry > wet + 50 {
+                    soil_cal.raw_dry.store(dry, Ordering::Relaxed);
+                    if let Some(ref n) = nvs {
+                        let _ = n.set_u64("raw_dry", dry as u64);
+                    }
+                    logs.push(format!("[cfg] raw_dry = {dry}"));
+                }
+            }
+            if let Some(wet) = pending.raw_wet {
+                let dry = soil_cal.raw_dry.load(Ordering::Relaxed);
+                if dry > wet + 50 {
+                    soil_cal.raw_wet.store(wet, Ordering::Relaxed);
+                    if let Some(ref n) = nvs {
+                        let _ = n.set_u64("raw_wet", wet as u64);
+                    }
+                    logs.push(format!("[cfg] raw_wet = {wet}"));
+                }
+            }
+            if let Some(en) = pending.sleep_enabled {
+                sleep_enabled = en;
+                if en {
+                    // 刚开启深睡时重新开始计时，留足操作时间
+                    awake_deadline = Instant::now() + Duration::from_secs(awake_secs);
+                }
+                if let Some(ref n) = nvs {
+                    let _ = n.set_u64("sleep_en", en as u64);
+                }
+                logs.push(format!("[cfg] sleep_enabled = {en}"));
+            }
+            if let Some(ss) = pending.sleep_secs {
+                sleep_secs = ss.clamp(30, 86400);
+                if let Some(ref n) = nvs {
+                    let _ = n.set_u64("sleep_s", sleep_secs);
+                }
+                logs.push(format!("[cfg] sleep_secs = {sleep_secs}s"));
+            }
+            if let Some(aw) = pending.awake_secs {
+                awake_secs = aw.clamp(10, 3600);
+                awake_deadline = Instant::now() + Duration::from_secs(awake_secs);
+                if let Some(ref n) = nvs {
+                    let _ = n.set_u64("awake_s", awake_secs);
+                }
+                logs.push(format!("[cfg] awake_secs = {awake_secs}s"));
+            }
+            if let Some(ms) = pending.modem_sleep {
+                modem_sleep = ms;
+                if wifi_ok {
+                    apply_wifi_ps(modem_sleep, &logs);
+                }
+                if let Some(ref n) = nvs {
+                    let _ = n.set_u64("modem_ps", ms as u64);
+                }
+            }
+            if let Some(ha) = pending.hold_awake {
+                hold_awake = ha;
+                if !ha {
+                    awake_deadline = Instant::now() + Duration::from_secs(awake_secs);
+                }
+                logs.push(format!("[cfg] hold_awake = {ha}"));
+            }
+            if let Some(vg) = pending.vin_gpio {
+                vin_gpio = vg;
+                if let Some(ref n) = nvs {
+                    let _ = n.set_u64("vin_gpio", vg as u64);
+                }
+                logs.push(format!("[cfg] vin_gpio(IO34) = {vg}"));
+            }
+            if let Some(om) = pending.oled_mode {
+                oled_mode = om & 3;
+                if let Some(ref n) = nvs {
+                    let _ = n.set_u64("oled_mode", oled_mode as u64);
+                }
+                if let Some(d) = oled.as_mut() {
+                    oled_deadline = Instant::now() + Duration::from_secs(OLED_TIMEOUT_SECS);
+                    if !oled_is_on {
+                        oled_needs_resync = !display::resync(d, oled_mode);
+                        oled_is_on = true;
+                    } else if !display::apply_mode(d, oled_mode) {
+                        oled_needs_resync = true;
+                    }
+                    last_oled_reassert = Instant::now();
+                }
+                logs.push(format!("[cfg] oled_mode = {oled_mode}"));
+            }
+        }
+        if let Some(test_secs) = pending.sleep_now_secs {
+            let s = test_secs.clamp(15, 3600);
+            logs.push(format!("[sleep] manual test deep sleep for {s}s..."));
+            thread::sleep(Duration::from_millis(500));
+            break s;
+        }
+
         let t = boot_instant.elapsed().as_secs();
+        let pump_was_on = pump_shared.lock().unwrap().is_on();
         let mode = *pump_mode.lock().unwrap();
         if mode == PumpMode::Auto {
-            match controller.update() {
-                watering_core::Action::PumpOn => {
-                    println!("[{t:>4}s] PUMP ON  moisture={:.2}", controller.last_moisture())
+            manual_start_time = None;
+            if batt_low_lock {
+                // 电池 <3.40V 禁泵保护，防止大电流抽水拉崩电池
+                pump_shared.lock().unwrap().set_on(false);
+            } else {
+                match controller.update() {
+                    watering_core::Action::PumpOn => logs.push(format!(
+                        "PUMP ON  moisture={:.2} (raw={})",
+                        controller.last_moisture(),
+                        soil_cal.last_raw.load(Ordering::Relaxed)
+                    )),
+                    watering_core::Action::PumpOff => logs.push(format!(
+                        "PUMP OFF moisture={:.2} (raw={}) count={}",
+                        controller.last_moisture(),
+                        soil_cal.last_raw.load(Ordering::Relaxed),
+                        controller.daily_count()
+                    )),
+                    watering_core::Action::None => {}
                 }
-                watering_core::Action::PumpOff => println!(
-                    "[{t:>4}s] PUMP OFF moisture={:.2} count={}",
-                    controller.last_moisture(),
-                    controller.daily_count()
-                ),
-                watering_core::Action::None => {}
             }
         } else {
-            // 手动模式：跳过自动状态机，直接驱动泵
-            let on = mode == PumpMode::ManualOn;
-            pump_shared.lock().unwrap().set_on(on);
+            let on = mode == PumpMode::ManualOn && !batt_low_lock;
+            if on {
+                if manual_start_time.is_none() {
+                    manual_start_time = Some(Instant::now());
+                    logs.push(format!("MANUAL PUMP ON ({pump_dur}s max)"));
+                }
+                let dur = controller.config_mut().max_single_water_time;
+                if manual_start_time.unwrap().elapsed() >= dur {
+                    *pump_mode.lock().unwrap() = PumpMode::Auto;
+                    pump_shared.lock().unwrap().set_on(false);
+                    manual_start_time = None;
+                    logs.push("MANUAL PUMP OFF (timeout)");
+                } else {
+                    pump_shared.lock().unwrap().set_on(true);
+                }
+            } else {
+                if manual_start_time.is_some() {
+                    logs.push("MANUAL PUMP OFF");
+                }
+                manual_start_time = None;
+                pump_shared.lock().unwrap().set_on(false);
+            }
         }
-        // 每 2s 打一行状态 + 更新共享快照 + 刷 OLED
+        // 停泵瞬间屏蔽 45 秒充电趋势判定，防止抽水后电压回弹误锁 Charging
+        if pump_was_on && !pump_shared.lock().unwrap().is_on() {
+            batt_tracker.blank(t, 45);
+        }
+
+        // 每 2s 更新传感器 + 电池滤波/充放电识别 + 快照 + 电池保护（MQTT 改为 60s 心跳 + 状态变化即时推送）
         if t / 2 != last_status / 2 {
+            // 即使处于低电禁泵或手动模式，也保持每 2s 实时采样土壤湿度，杜绝读数冻住
+            let live_moisture = if batt_low_lock || mode != PumpMode::Auto {
+                soil_shared.lock().unwrap().read_moisture()
+            } else {
+                controller.last_moisture()
+            };
+            let raw = soil_cal.last_raw.load(Ordering::Relaxed);
+            let probe_ok = soil_cal.probe_ok.load(Ordering::Relaxed);
+            let dry = soil_cal.raw_dry.load(Ordering::Relaxed);
+            let wet = soil_cal.raw_wet.load(Ordering::Relaxed);
+            let rssi = wifi_handle.as_ref().and_then(|w| w.wifi().get_rssi().ok());
+            let chrg_hi = pin_chrg.is_high();
+            let done_hi = pin_done.is_high();
+            let hw_state = if vin_gpio {
+                Some(match (chrg_hi, done_hi) {
+                    (false, true) => ChargeState::Charging,
+                    (true, false) => ChargeState::Full,
+                    _ => ChargeState::Discharging,
+                })
+            } else {
+                None
+            };
+            let (bat, charge_state, batt_src) = batt_tracker.update(t, battery.read(), hw_state);
+            last_bat = bat;
+
+            if charge_state != last_charge_state {
+                logs.push(format!(
+                    "[batt] state -> {} ({})",
+                    charge_state.as_str(),
+                    bat.map(|(v, p)| format!("{v:.2}V/{p}%"))
+                        .unwrap_or_else(|| "n/a".into())
+                ));
+                if charge_state == ChargeState::Charging {
+                    full_since = None;
+                    if let Some(d) = oled.as_mut() {
+                        if !oled_is_on {
+                            oled_needs_resync = !display::resync(d, oled_mode);
+                            last_oled_reassert = Instant::now();
+                            oled_is_on = true;
+                        }
+                    }
+                } else if charge_state == ChargeState::Full {
+                    full_since = Some(Instant::now());
+                } else {
+                    // 拔掉充电线：立即息屏回长关省电模式
+                    full_since = None;
+                    if oled_is_on {
+                        if let Some(d) = oled.as_mut() {
+                            let _ = display::set_on(d, false);
+                        }
+                        oled_is_on = false;
+                        oled_needs_resync = false;
+                        batt_tracker.blank(t, 30);
+                        logs.push("[oled] off (charger disconnected)");
+                    }
+                }
+                last_charge_state = charge_state;
+            }
+
+            // 低电健康保护（带 3.40V 锁止 / 3.45V 解锁滞回，防止边界反复刷日志）
+            if charge_state != ChargeState::Discharging {
+                batt_low_lock = false;
+            } else if let Some((v, _)) = bat {
+                if v < BATTERY_PUMP_MIN_V {
+                    batt_low_lock = true;
+                } else if v >= BATTERY_PUMP_MIN_V + 0.05 {
+                    batt_low_lock = false;
+                }
+            } else {
+                batt_low_lock = false;
+            }
+            if batt_low_lock && !batt_low_logged {
+                logs.push(format!(
+                    "[batt] LOW <{BATTERY_PUMP_MIN_V:.2}V -> pump locked for battery health"
+                ));
+                batt_low_logged = true;
+            } else if !batt_low_lock {
+                batt_low_logged = false;
+            }
+
+            if charge_state == ChargeState::Discharging
+                && bat.map(|(v, _)| v < BATTERY_CUTOFF_V).unwrap_or(false)
+            {
+                critical_batt_ticks += 1;
+                if critical_batt_ticks >= 3 {
+                    // 连续 6s <3.25V：进入 6 小时超长护电池深睡，太阳充回电后自动复活
+                    logs.push(format!(
+                        "[batt] CRITICAL <{BATTERY_CUTOFF_V:.2}V -> 6h low-batt protection sleep!"
+                    ));
+                    low_batt_shutdown = true;
+                    break 21600;
+                }
+            } else {
+                critical_batt_ticks = 0;
+            }
+
+            let ota_busy = ota_progress.lock().unwrap().phase == "downloading";
+            let sleep_in_s = if sleep_enabled && !hold_awake && !ota_busy {
+                Some(awake_deadline.saturating_duration_since(Instant::now()).as_secs())
+            } else {
+                None
+            };
+
             println!(
-                "[{t:>4}s] state={:?} moisture={:.2} level={:?} count={}",
+                "[{t:>4}s] state={:?} moisture={:.2}(raw={raw},ok={probe_ok}) level={:?} count={} bat={:?} chg={} sleep_in={:?}",
                 controller.state(),
-                controller.last_moisture(),
+                live_moisture,
                 controller.last_level(),
-                controller.daily_count()
+                controller.daily_count(),
+                bat,
+                charge_state.as_str(),
+                sleep_in_s
             );
+            let pump_on_now = pump_shared.lock().unwrap().is_on();
+            let manual_now = *pump_mode.lock().unwrap() != PumpMode::Auto;
             {
                 let mut s = state.lock().unwrap();
-                let manual = *pump_mode.lock().unwrap() != PumpMode::Auto;
-                s.moisture = controller.last_moisture();
+                s.moisture = live_moisture;
+                s.moisture_raw = raw;
+                s.probe_ok = probe_ok;
+                s.raw_dry = dry;
+                s.raw_wet = wet;
                 s.level = format!("{:?}", controller.last_level());
-                s.state = if manual {
+                s.state = if manual_now {
                     "手动".to_string()
                 } else {
                     format!("{:?}", controller.state())
                 };
-                s.pump_on = pump_shared.lock().unwrap().is_on();
-                s.pump_manual = manual;
+                s.pump_on = pump_on_now;
+                s.pump_manual = manual_now;
+                s.pump_duration_s = pump_dur;
                 s.daily_count = controller.daily_count();
                 s.daily_limit = daily_limit;
                 s.uptime_s = t;
-                if let Some((v, pct)) = battery.read() {
+                s.rssi = rssi;
+                s.sleep_enabled = sleep_enabled;
+                s.sleep_secs = sleep_secs;
+                s.awake_secs = awake_secs;
+                s.modem_sleep = modem_sleep;
+                s.hold_awake = hold_awake;
+                s.sleep_in_s = sleep_in_s;
+                s.oled_on = oled_is_on;
+                s.oled_mode = oled_mode;
+                s.charge_state = charge_state.as_str().to_string();
+                s.batt_low_lock = batt_low_lock;
+                s.vin_gpio = vin_gpio;
+                s.chrg_pin = chrg_hi;
+                s.done_pin = done_hi;
+                s.batt_src = batt_src.to_string();
+                if let Some((v, pct)) = bat {
                     s.battery_v = Some(v);
                     s.battery_pct = Some(pct);
                 } else {
@@ -625,67 +1653,442 @@ fn main() -> Result<()> {
                     s.battery_pct = None;
                 }
             }
-            if let Some(d) = oled.as_mut() {
-                let rssi = wifi_handle
-                    .as_ref()
-                    .and_then(|w| w.wifi().get_rssi().ok());
-                display::draw(
-                    d,
-                    controller.last_moisture(),
-                    controller.last_level(),
-                    controller.state() == watering_core::WateringState::Watering,
-                    controller.daily_count(),
-                    daily_limit,
-                    rssi,
-                    DEEP_SLEEP_ENABLED,
-                );
+            // 检查 MQTT QoS1 确认：追踪实时上报是否成功，以及补报队列是否全部被 broker 确认
+            {
+                let acks = mqtt_acked_ids.lock().unwrap();
+                if !live_pub_confirmed && live_pub_ids.iter().any(|id| acks.contains(id)) {
+                    live_pub_confirmed = true;
+                }
+                if !backfill_inflight.is_empty() {
+                    let mut acked_indices = Vec::new();
+                    for &(mid, idx) in &backfill_inflight {
+                        if acks.contains(&mid) {
+                            acked_indices.push(idx);
+                        }
+                    }
+                    if acked_indices.len() == backfill_inflight.len() {
+                        let flushed = pending_samples.len();
+                        pending_samples.clear();
+                        backfill_inflight.clear();
+                        save_pending_samples(&nvs_partition, &pending_samples);
+                        logs.push(format!("[cache] backfilled {flushed} offline samples -> NVS cleared"));
+                    }
+                }
+            }
+
+            // 连上 MQTT 后立即按原时间戳补发 NVS 中缓存的历史失败样本（QoS1 确认后才清空）
+            if !backfill_started
+                && !pending_samples.is_empty()
+                && mqtt_connected.load(Ordering::Relaxed)
+            {
+                if let Some(client) = mqtt_client.as_mut() {
+                    backfill_started = true;
+                    for (idx, sample) in pending_samples.iter().enumerate() {
+                        let js = sample.to_backfill_json();
+                        if let Ok(mid) = client.enqueue(
+                            "devices/watering/backfill",
+                            QoS::AtLeastOnce,
+                            false,
+                            js.as_bytes(),
+                        ) {
+                            backfill_inflight.push((mid, idx));
+                        }
+                    }
+                    logs.push(format!(
+                        "[cache] enqueued {} offline samples for backfill",
+                        backfill_inflight.len()
+                    ));
+                }
+            }
+
+            // MQTT 省电上报：首次/状态变化立即推，空闲时每 60s 心跳一次（QoS1 确保送达）
+            let mqtt_sig = (
+                pump_on_now,
+                controller.daily_count(),
+                charge_state,
+                batt_low_lock,
+                oled_is_on,
+                sleep_enabled,
+                probe_ok,
+                manual_now,
+            );
+            let mqtt_due = last_mqtt_pub
+                .map(|ts| ts.elapsed() >= Duration::from_secs(MQTT_HEARTBEAT_SECS))
+                .unwrap_or(true)
+                || last_mqtt_sig != Some(mqtt_sig);
+            if mqtt_due {
+                if let Some(client) = mqtt_client.as_mut() {
+                    let json = web::render_json(&state.lock().unwrap());
+                    if let Ok(mid) = client.enqueue(
+                        "devices/watering/state",
+                        QoS::AtLeastOnce,
+                        true,
+                        json.as_bytes(),
+                    ) {
+                        live_pub_ids.push(mid);
+                    }
+                    last_mqtt_pub = Some(Instant::now());
+                    last_mqtt_sig = Some(mqtt_sig);
+                }
+            }
+
+            // 常驻模式白天定时刷新天气（07:00~19:00 每 6h 刷一次，夜间不拉）
+            if wifi_ok {
+                if let Some((lat, lon, ref city)) = weather_coords {
+                    let due = last_weather_fetch
+                        .map(|ts| ts.elapsed() >= Duration::from_secs(WEATHER_REFRESH_SECS))
+                        .unwrap_or(true);
+                    if due {
+                        let unix_s = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or(Duration::ZERO)
+                            .as_secs();
+                        let bj_hour = ((unix_s + 8 * 3600) % 86400) / 3600;
+                        if (7..=19).contains(&bj_hour) {
+                            last_weather_fetch = Some(Instant::now());
+                            let st_w = state.clone();
+                            let lg_w = logs.clone();
+                            let city_w = city.clone();
+                            let _ = thread::Builder::new().stack_size(16 * 1024).spawn(move || {
+                                match weather::fetch(lat, lon) {
+                                    Ok(w) => {
+                                        lg_w.push(format!(
+                                            "[weather] {} {} {:.0}C rain={:.1}mm",
+                                            city_w, w.desc, w.temp_c, w.rain_mm
+                                        ));
+                                        let mut s = st_w.lock().unwrap();
+                                        s.weather_desc = w.desc;
+                                        s.temp_c = Some(w.temp_c);
+                                        s.rain_mm = Some(w.rain_mm);
+                                    }
+                                    Err(e) => lg_w.push(format!("[weather] refresh failed: {e:#}")),
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 常规模式 OLED 绘制（默认长关；仅按键/网页点亮后的 30s 窗口内刷新，超时熄灭）
+            let in_demo = demo_start
+                .map(|s| s.elapsed() < Duration::from_secs(demo_secs))
+                .unwrap_or(false);
+            let is_chg_anim =
+                in_demo || last_charge_state == ChargeState::Charging || last_charge_state == ChargeState::Full;
+            if !is_chg_anim {
+                if let Some(d) = oled.as_mut() {
+                    let is_watering = pump_shared.lock().unwrap().is_on()
+                        || controller.state() == watering_core::WateringState::Watering;
+                    if oled_is_on {
+                        if Instant::now() >= oled_deadline {
+                            let _ = display::set_on(d, false);
+                            oled_is_on = false;
+                            oled_needs_resync = false;
+                            batt_tracker.blank(t, 30);
+                            logs.push("[oled] auto sleep (timeout)");
+                        } else {
+                            if oled_needs_resync {
+                                if display::resync(d, oled_mode) {
+                                    oled_needs_resync = false;
+                                    last_oled_reassert = Instant::now();
+                                    logs.push("[oled] resync ok");
+                                }
+                            } else if last_oled_reassert.elapsed() >= Duration::from_secs(3) {
+                                if !display::reassert_mode(d, oled_mode) {
+                                    oled_needs_resync = true;
+                                }
+                                last_oled_reassert = Instant::now();
+                            }
+                            if !display::draw(
+                                d,
+                                live_moisture,
+                                probe_ok,
+                                controller.last_level(),
+                                is_watering,
+                                controller.daily_count(),
+                                daily_limit,
+                                rssi,
+                                sleep_enabled,
+                                bat,
+                            ) {
+                                logs.push("[oled] i2c flush error -> resync");
+                                oled_needs_resync = !display::resync(d, oled_mode);
+                                last_oled_reassert = Instant::now();
+                            }
+                        }
+                    }
+                }
             }
             last_status = t;
         }
-        // WiFi 断线自动重连：信号弱掉线后，拿回信号好的地方能自动恢复
+
+        // 充电常亮 / 演示模式：每 330ms（~3 FPS）刷新一次「花即进度条」像素动画
+        if let Some(d) = oled.as_mut() {
+            let demo_elapsed = demo_start.map(|s| s.elapsed());
+            let in_demo = demo_elapsed
+                .map(|e| e < Duration::from_secs(demo_secs))
+                .unwrap_or(false);
+            if demo_start.is_some() && !in_demo {
+                demo_start = None;
+                oled_deadline = Instant::now() + Duration::from_secs(OLED_TIMEOUT_SECS);
+            }
+
+            if in_demo {
+                let elapsed_ms = demo_elapsed.unwrap().as_millis() as u64;
+                let total_ms = (demo_secs * 1000).max(1);
+                let demo_pct = ((elapsed_ms * 100) / total_ms).min(100) as u8;
+                if !oled_is_on {
+                    oled_needs_resync = !display::resync(d, oled_mode);
+                    last_oled_reassert = Instant::now();
+                    oled_is_on = true;
+                } else if oled_needs_resync {
+                    if display::resync(d, oled_mode) {
+                        oled_needs_resync = false;
+                        last_oled_reassert = Instant::now();
+                        logs.push("[oled] resync ok");
+                    }
+                } else if last_oled_reassert.elapsed() >= Duration::from_secs(3) {
+                    if !display::reassert_mode(d, oled_mode) {
+                        oled_needs_resync = true;
+                    }
+                    last_oled_reassert = Instant::now();
+                }
+                if !display::draw_charging(
+                    d,
+                    demo_pct,
+                    last_bat.map(|(v, _)| v),
+                    demo_pct >= 98,
+                    true,
+                    anim_frame,
+                ) {
+                    logs.push("[oled] i2c flush error (demo) -> resync");
+                    oled_needs_resync = !display::resync(d, oled_mode);
+                    last_oled_reassert = Instant::now();
+                }
+                anim_frame = anim_frame.wrapping_add(1);
+            } else if last_charge_state == ChargeState::Charging
+                || last_charge_state == ChargeState::Full
+            {
+                let full_timed_out = last_charge_state == ChargeState::Full
+                    && full_since
+                        .map(|fs| fs.elapsed() >= Duration::from_secs(FULL_OLED_KEEP_SECS))
+                        .unwrap_or(false)
+                    && Instant::now() >= oled_deadline;
+                if full_timed_out {
+                    if oled_is_on {
+                        let _ = display::set_on(d, false);
+                        oled_is_on = false;
+                        oled_needs_resync = false;
+                        batt_tracker.blank(t, 30);
+                        logs.push("[oled] full charge auto sleep (anti-burn-in)");
+                    }
+                } else {
+                    if !oled_is_on && last_charge_state == ChargeState::Charging && !is_timer_wake {
+                        oled_needs_resync = !display::resync(d, oled_mode);
+                        last_oled_reassert = Instant::now();
+                        oled_is_on = true;
+                    }
+                    if oled_is_on {
+                        if oled_needs_resync {
+                            if display::resync(d, oled_mode) {
+                                oled_needs_resync = false;
+                                last_oled_reassert = Instant::now();
+                                logs.push("[oled] resync ok");
+                            }
+                        } else if last_oled_reassert.elapsed() >= Duration::from_secs(3) {
+                            if !display::reassert_mode(d, oled_mode) {
+                                oled_needs_resync = true;
+                            }
+                            last_oled_reassert = Instant::now();
+                        }
+                        let (v, pct) = match last_bat {
+                            Some((v, p)) => (Some(v), p),
+                            None => (None, 0),
+                        };
+                        if !display::draw_charging(
+                            d,
+                            pct,
+                            v,
+                            last_charge_state == ChargeState::Full,
+                            false,
+                            anim_frame,
+                        ) {
+                            logs.push("[oled] i2c flush error (chg) -> resync");
+                            oled_needs_resync = !display::resync(d, oled_mode);
+                            last_oled_reassert = Instant::now();
+                        }
+                        anim_frame = anim_frame.wrapping_add(1);
+                    }
+                }
+            }
+        }
+
+        // WiFi 断线自动重连
         if let Some(w) = wifi_handle.as_mut() {
             if !w.is_connected().unwrap_or(false)
                 && last_reconnect.elapsed() >= Duration::from_secs(15)
             {
-                println!("[wifi] disconnected, reconnecting...");
+                logs.push("[wifi] disconnected, reconnecting...");
                 match w.connect() {
                     Ok(()) => {
                         w.wait_netif_up().ok();
-                        println!("[wifi] reconnected");
+                        logs.push("[wifi] reconnected");
                     }
-                    Err(e) => println!("[wifi] reconnect failed: {e:?}"),
+                    Err(e) => logs.push(format!("[wifi] reconnect failed: {e:?}")),
                 }
                 last_reconnect = Instant::now();
             }
         }
-        // 窗口结束：未在浇水就准备入睡；泵正在浇则推迟到本轮浇完；
-        // 手动模式下不睡（网页正在被人为操控，睡过去就失联了）；
-        // 常开模式（DEEP_SLEEP_ENABLED=false）永不入睡
-        if DEEP_SLEEP_ENABLED
+
+        // 检查是否进入深度睡眠（浇水/手动/OTA/暂停休眠时绝不睡；
+        // 太阳能充电期间照常按周期深睡，把 99% 太阳能电流留给电池充电）
+        let ota_busy = ota_progress.lock().unwrap().phase == "downloading";
+        if sleep_enabled
+            && !hold_awake
+            && !ota_busy
             && Instant::now() >= awake_deadline
             && controller.state() != watering_core::WateringState::Watering
             && *pump_mode.lock().unwrap() == PumpMode::Auto
         {
-            break;
+            // 夜间（北京时间 21:00 ~ 07:00）自动拉长深睡到 2 小时，减少 75% 夜间射频唤醒
+            let unix_s = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or(Duration::ZERO)
+                .as_secs();
+            let target = if unix_s > 1_700_000_000 {
+                let bj_hour = ((unix_s + 8 * 3600) % 86400) / 3600;
+                if bj_hour >= 21 || bj_hour < 7 {
+                    sleep_secs.max(NIGHT_SLEEP_SECS)
+                } else {
+                    sleep_secs
+                }
+            } else {
+                sleep_secs
+            };
+            break target;
         }
-        thread::sleep(Duration::from_millis(500));
+
+        let animating = demo_start.is_some()
+            || (oled_is_on
+                && (last_charge_state == ChargeState::Charging
+                    || last_charge_state == ChargeState::Full));
+        thread::sleep(Duration::from_millis(if animating { 330 } else { 500 }));
+    };
+
+    // —— 深度睡眠 / 低电软关机 ——
+    pump_shared.lock().unwrap().set_on(false);
+    unsafe { esp_idf_svc::sys::gpio_set_level(26, 0) };
+    // 入睡前彻底关闭 OLED 升压与像素（功耗降到 <0.01mA，防烧屏）
+    if let Some(d) = oled.as_mut() {
+        display::set_on(d, false);
+    }
+    // 入睡前推送一条带 retain 的最终状态到 MQTT（QoS1），等待 broker PUBACK；
+    // 若整轮唤醒均未收到 broker 确认（断网 / 路由器抖动 / Mac 休眠），则把本条采样持久化到 NVS，等下次连网一起补报！
+    let mut final_mid: Option<u32> = None;
+    if let Some(client) = mqtt_client.as_mut() {
+        {
+            let mut s = state.lock().unwrap();
+            s.oled_on = false;
+            s.sleep_in_s = Some(0);
+            s.state = if low_batt_shutdown {
+                "LowBattShutdown".to_string()
+            } else {
+                format!("Sleeping({sleep_target_secs}s)")
+            };
+        }
+        let json = web::render_json(&state.lock().unwrap());
+        if let Ok(mid) = client.enqueue(
+            "devices/watering/state",
+            QoS::AtLeastOnce,
+            true,
+            json.as_bytes(),
+        ) {
+            final_mid = Some(mid);
+            live_pub_ids.push(mid);
+        }
+        // 最多等 1200ms 等待 broker PUBACK（正常局域网 ~40ms 即确认返回）
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_millis(1200) {
+            let acks = mqtt_acked_ids.lock().unwrap();
+            let final_ok = final_mid.map(|m| acks.contains(&m)).unwrap_or(false);
+            let backfill_ok = backfill_inflight.is_empty()
+                || backfill_inflight.iter().all(|(m, _)| acks.contains(m));
+            if final_ok {
+                live_pub_confirmed = true;
+            }
+            if !backfill_inflight.is_empty() && backfill_ok {
+                let flushed = pending_samples.len();
+                pending_samples.clear();
+                backfill_inflight.clear();
+                save_pending_samples(&nvs_partition, &pending_samples);
+                logs.push(format!("[cache] backfilled {flushed} offline samples before sleep"));
+            }
+            if final_ok && backfill_ok {
+                break;
+            }
+            drop(acks);
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
-    // —— 深度睡眠 ------
-    // GPIO26 显式拉低兜底保证泵关；深睡后非 RTC 引脚驱动失效，
-    // 继电器输入自然回落，泵保持断开。
-    unsafe { esp_idf_svc::sys::gpio_set_level(26, 0) };
-    println!(
-        "[sleep] deep sleep {}min (count={})",
-        SLEEP_SECS / 60,
-        controller.daily_count()
-    );
-    // 睡着时设备离线（网页/串口不可达）是预期行为：续航换在线
-    // esp_deep_sleep 的绑定类型为 `!`（永不返回）
-    unsafe { esp_idf_svc::sys::esp_deep_sleep(SLEEP_SECS * 1_000_000) }
-}
+    if !live_pub_confirmed {
+        let unix_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_secs();
+        let st = state.lock().unwrap();
+        let mut flags: u8 = 0;
+        if st.probe_ok { flags |= 1; }
+        if st.level == "Normal" { flags |= 2; }
+        if st.pump_on { flags |= 4; }
+        if st.batt_low_lock { flags |= 8; }
+        if st.sleep_enabled { flags |= 16; }
+        if st.chrg_pin { flags |= 32; }
+        if st.done_pin { flags |= 64; }
+        if st.batt_src == "J6" { flags |= 128; }
+        let sample = PendingSample {
+            ts_unix: unix_s,
+            bat_mv: st.battery_v.map(|v| (v * 1000.0).round().clamp(0.0, 65000.0) as u16).unwrap_or(0),
+            bat_pct: st.battery_pct.unwrap_or(0),
+            charge_state: match st.charge_state.as_str() {
+                "Charging" => 1,
+                "Full" => 2,
+                _ => 0,
+            },
+            moisture_raw: st.moisture_raw,
+            moisture_x10: (st.moisture * 1000.0).round().clamp(0.0, 1000.0) as u16,
+            flags,
+            daily_count: st.daily_count.min(255) as u8,
+            rssi: st.rssi.unwrap_or(0).clamp(-127, 0) as i8,
+            rst_code: reason as u8,
+            wake_code: wakeup as u8,
+            sleep_mins: (sleep_target_secs / 60).min(65535) as u16,
+            _pad: 0,
+        };
+        drop(st);
+        pending_samples.push(sample);
+        if pending_samples.len() > MAX_PENDING_SAMPLES {
+            let drop_n = pending_samples.len() - MAX_PENDING_SAMPLES;
+            pending_samples.drain(0..drop_n);
+        }
+        save_pending_samples(&nvs_partition, &pending_samples);
+        logs.push(format!(
+            "[cache] MQTT upload failed -> stored sample in NVS (pending={}/{})",
+            pending_samples.len(),
+            MAX_PENDING_SAMPLES
+        ));
+    }
 
-/// WiFi 句柄保持存活（drop 即断网），泄漏一点点内存换常连接。
-fn keep_alive<T>(v: T) {
-    std::mem::forget(v);
+    logs.push(format!(
+        "[sleep] entering {} for {}s (OLED off, count={})",
+        if low_batt_shutdown {
+            "LOW-BATT SOFT SHUTDOWN"
+        } else {
+            "deep sleep"
+        },
+        sleep_target_secs,
+        controller.daily_count()
+    ));
+    thread::sleep(Duration::from_millis(120));
+    unsafe { esp_idf_svc::sys::esp_deep_sleep(sleep_target_secs * 1_000_000) }
 }

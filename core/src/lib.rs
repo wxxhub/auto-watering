@@ -228,13 +228,11 @@ where
         self.last_moisture = moisture;
         self.last_level = level;
 
-        let action = match self.state {
+        match self.state {
             WateringState::Idle => self.try_start_watering(now, moisture, level),
             WateringState::Watering => self.try_stop_watering(now, moisture, level),
             WateringState::Soak => self.try_soak_step(now, moisture, level),
-        };
-
-        action
+        }
     }
 
     fn try_start_watering(
@@ -383,6 +381,11 @@ where
         &self.clock
     }
 
+    /// 暴露持久化配置的修改入口，允许运行时修改（例如来自网页）。
+    pub fn config_mut(&mut self) -> &mut WateringConfig {
+        &mut self.config
+    }
+
     /// 暴露水位传感器引用，供仿真/测试动态改变水位。
     pub fn water_level(&self) -> &W {
         &self.water_level
@@ -407,6 +410,12 @@ pub mod mocks {
     /// 可手动推进的假时钟。
     pub struct FakeClock {
         t: Rc<RefCell<Duration>>,
+    }
+
+    impl Default for FakeClock {
+        fn default() -> Self {
+            Self::new()
+        }
     }
 
     impl FakeClock {

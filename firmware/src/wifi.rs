@@ -37,8 +37,26 @@ pub fn connect(
     }))?;
 
     wifi.start()?;
-    wifi.connect()?;
-    wifi.wait_netif_up()?;
+    let mut last_err = None;
+    for attempt in 1..=2 {
+        match wifi.connect().and_then(|_| wifi.wait_netif_up()) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                println!("[wifi] connect attempt {attempt}/2 failed: {e:?}");
+                last_err = Some(e);
+                if attempt < 2 {
+                    let _ = wifi.disconnect();
+                    std::thread::sleep(std::time::Duration::from_millis(800));
+                }
+            }
+        }
+    }
+    if let Some(e) = last_err {
+        return Err(e.into());
+    }
     unsafe { set_static_ip(wifi.wifi().sta_netif())? };
     Ok(wifi)
 }

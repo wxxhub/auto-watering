@@ -1,0 +1,485 @@
+{
+  "project": "Auto Watering System - Carrier Board",
+  "version": "2.7",
+  "description": "DOIT ESP32 DevKit V1 (30 针) 转接底板 v2.7（嘉立创 SMT 代焊优化版）。阻容、二极管、MOS 管、按键全部采用嘉立创基础库贴片件（零换料费）；外形、安装孔、插座位置与 v2.6 完全一致。",
+  "notes": [
+    "U1 用两条 1x15 排母，两排间距必须用卡尺实测（DOIT 30 针常见 25.4mm，部分山寨板 22.86mm）。",
+    "OLED 引脚顺序按 GND-VCC-SCL-SDA，到手的屏若为 VCC-GND-SCL-SDA 必须改板或交叉接线。",
+    "继电器模块 IN 由 3.3V GPIO 驱动，需确认所购模块为高电平触发且 3.3V 可触发（固件按高电平吸合编写）。",
+    "补光灯与水泵共用 UPS 5V：固件应在水泵运行时暂停补光灯，避免超出 UPS 输出能力。",
+    "J8（补光灯）与 J13（水泵）都是 USB-A，丝印分别标 LIGHT / PUMP，注意不要插反。",
+    "水泵电流：J5+ → J13 VBUS → USB 水泵 → J13 GND (PUMP_N) → Q2 漏极→源极 → GND；备份继电器触点 COM/NO 与 Q2 并联（J7）。",
+    "继电器备份启用方法：在背面 H1-H4 装继电器模块，J4 接控制、J7 接触点（COM→J7.1，NO→J7.2）；若 Q2 损坏常通需拆除 Q2。",
+    "v2.7：所有阻容、二极管、MOS 管、按键均为嘉立创基础库贴片件，适合 SMT 代焊；连接器保持直插保证插拔强度。"
+  ],
+  "bom": [
+    {
+      "designator": "U1A, U1B",
+      "component": "排母 1x15 P2.54",
+      "description": "插 DOIT ESP32 DevKit V1 30 针（左右两排）"
+    },
+    {
+      "designator": "J1",
+      "component": "排针 1x3 P2.54",
+      "description": "土壤湿度传感器：3V3 / GND / AOUT"
+    },
+    {
+      "designator": "J2",
+      "component": "排针 1x2 P2.54",
+      "description": "水位浮子开关：SIG / GND（ESP32 内部上拉）"
+    },
+    {
+      "designator": "J3",
+      "component": "排针 1x4 P2.54 (PZ254V-11-04P, LCSC C2691448)",
+      "description": "OLED（装在外壳盖子窗口后）：GND / VCC / SCL / SDA，用 4 根母对母杜邦线连接"
+    },
+    {
+      "designator": "J4",
+      "component": "排针 1x3 P2.54",
+      "description": "【备份】继电器模块控制：5V / GND / IN（IO26，与 Q2 栅极同一信号）；平时不接"
+    },
+    {
+      "designator": "J5",
+      "component": "KF301-5.08-2P 螺丝端子",
+      "description": "5V 输入，来自 YB-UPS 板 OUT"
+    },
+    {
+      "designator": "J6",
+      "component": "排针 1x2 P2.54",
+      "description": "电池电压采样：接 UPS 板电池 BAT+ / GND"
+    },
+    {
+      "designator": "J7",
+      "component": "KF301-5.08-2P 螺丝端子 (LCSC C474881)",
+      "description": "【备份】继电器模块触点：1=COM（接 GND），2=NO（接水泵负极 PUMP_N），与 Q2 并联；平时不接"
+    },
+    {
+      "designator": "J8",
+      "component": "USB-A 母座 弯插 (KH-AF90DIP-112, LCSC C503996)",
+      "description": "补光灯插座：插 5V USB 植物补光灯（建议 ≤1A/5W）。D+/D- 短接（充电口标识），外壳不接地（低边开关，外壳接地会让灯常亮）"
+    },
+    {
+      "designator": "J9",
+      "component": "排针 1x4 P2.54 (LCSC C2691448)",
+      "description": "光照传感器 BH1750（I2C 0x23）：GND / 3V3 / SCL / SDA，与 OLED 同序"
+    },
+    {
+      "designator": "J10",
+      "component": "双排针 2x12 P2.54 (PZ254V-12-24P, LCSC C492429)",
+      "description": "扩展口：引出全部空闲 GPIO + I2C + 5V/3V3/GND。IO16/IO17 建议给 ESP32-CAM 串口；IO34/35/36 仅输入；IO2/IO12/IO15 为启动脚，上电时勿被外设拉高/拉低"
+    },
+    {
+      "designator": "J11",
+      "component": "排针 1x2 P2.54 (LCSC C492401)",
+      "description": "接 YD-UPS 4 针排针的 KEY / GND"
+    },
+    {
+      "designator": "J13",
+      "component": "USB-A 母座 弯插 (KH-AF90DIP-112, LCSC C503996)",
+      "description": "水泵快拆：插 5V USB 水泵。VBUS 常接 +5V，GND 脚经 Q2（或备份继电器）低边开关；外壳不接地；D+/D- 短接"
+    },
+    {
+      "designator": "J12",
+      "component": "排针 1x2 P2.54 (LCSC C492401)",
+      "description": "外壳电源按钮（EXT KEY）：与板载 SW1 并联，接防水自复位按钮"
+    },
+    {
+      "designator": "H1-H4",
+      "component": "M3 安装孔（板载）",
+      "description": "【备份】继电器模块安装孔，孔距 20x30mm，装在本板背面右半边"
+    },
+    {
+      "designator": "R1, R2, R7, R9",
+      "component": "100kΩ 0805 1% 贴片电阻 (0805W8F1003T5E, LCSC C149504, 基础库)",
+      "description": "R1/R2 电池分压；R7/R9 MOS 管栅极下拉（上电关断）"
+    },
+    {
+      "designator": "R6, R8",
+      "component": "100Ω 0805 1% 贴片电阻 (0805W8F1000T5E, LCSC C17408, 基础库)",
+      "description": "Q1/Q2 栅极限流电阻"
+    },
+    {
+      "designator": "C1",
+      "component": "100nF 50V X7R 0805 贴片电容 (CC0805KRX7R9BB104, LCSC C49678, 基础库)",
+      "description": "电池分压 ADC 滤波"
+    },
+    {
+      "designator": "C2, C3, C4",
+      "component": "22µF 25V X5R 0805 贴片电容 (CL21A226MAQNNNE, LCSC C45783, 基础库)",
+      "description": "5V 母线储能滤波（3 颗并联 66µF，低 ESR，免电解电容扩展库换料费）"
+    },
+    {
+      "designator": "D1, D2",
+      "component": "SS34 40V 3A SMA 贴片肖特基二极管 (LCSC C8678, 基础库)",
+      "description": "D1 补光灯续流，D2 水泵续流"
+    },
+    {
+      "designator": "Q1, Q2",
+      "component": "AO3400A 30V 5.7A SOT-23 贴片 N-MOS (LCSC C20917, 基础库)",
+      "description": "3.3V 栅极可饱和导通（~35mΩ）；Q1 补光灯 PWM，Q2 水泵开关"
+    },
+    {
+      "designator": "SW1",
+      "component": "TS-1187A-B-A-B 贴片轻触开关 (LCSC C318884, 基础库)",
+      "description": "充放电板开关键（经 J11 接 YD-UPS KEY/GND，对角脚 1/4）"
+    },
+    {
+      "designator": "R3, R4, R5",
+      "component": "10kΩ 0805 1% 贴片电阻 (0805W8F1002T5E, LCSC C17414, 基础库)",
+      "description": "R3 水位开关外部上拉；R4/R5 I2C (SCL/SDA) 外部上拉（10kΩ 既能兜底也不怕和 OLED/BH1750 自带上拉冲突）"
+    }
+  ],
+  "esp32_pinout_doit_v1_30pin": {
+    "left_top_to_bottom": [
+      "EN",
+      "VP/IO36",
+      "VN/IO39",
+      "IO34",
+      "IO35",
+      "IO32",
+      "IO33",
+      "IO25",
+      "IO26",
+      "IO27",
+      "IO14",
+      "IO12",
+      "IO13",
+      "GND",
+      "VIN"
+    ],
+    "right_top_to_bottom": [
+      "IO23",
+      "IO22",
+      "TX0",
+      "RX0",
+      "IO21",
+      "IO19",
+      "IO18",
+      "IO5",
+      "TX2/IO17",
+      "RX2/IO16",
+      "IO4",
+      "IO2",
+      "IO15",
+      "GND",
+      "3V3"
+    ]
+  },
+  "nets": [
+    {
+      "name": "+5V",
+      "nodes": [
+        "U1A:15(VIN)",
+        "J5:1",
+        "J4:1",
+        "C2:+",
+        "J10:1",
+        "J10:2",
+        "J8:1",
+        "D1:1(K)",
+        "J13:1(VBUS)",
+        "D2:1(K)",
+        "C3:1",
+        "C4:1"
+      ]
+    },
+    {
+      "name": "+3V3",
+      "nodes": [
+        "U1B:15(3V3)",
+        "J1:1",
+        "J3:2",
+        "R3:2",
+        "R4:2",
+        "R5:2",
+        "J10:5",
+        "J10:6",
+        "J9:2"
+      ]
+    },
+    {
+      "name": "GND",
+      "nodes": [
+        "U1A:14(GND)",
+        "U1B:14(GND)",
+        "J1:2",
+        "J2:2",
+        "J3:1",
+        "J4:2",
+        "J5:2",
+        "J6:2",
+        "R2:2",
+        "C1:2",
+        "C2:-",
+        "J10:3",
+        "J10:4",
+        "R7:2",
+        "Q1:2(S)",
+        "J9:1",
+        "SW1:4",
+        "J11:2",
+        "J12:2",
+        "Q2:2(S)",
+        "R9:2",
+        "J7:1(COM)",
+        "C3:2",
+        "C4:2"
+      ]
+    },
+    {
+      "name": "SOIL_ADC",
+      "nodes": [
+        "U1A:7(IO33)",
+        "J1:3"
+      ]
+    },
+    {
+      "name": "WATER_LEVEL",
+      "nodes": [
+        "U1A:8(IO25)",
+        "J2:1",
+        "R3:1"
+      ]
+    },
+    {
+      "name": "I2C_SCL",
+      "nodes": [
+        "U1B:2(IO22)",
+        "J3:3",
+        "R4:1",
+        "J10:8",
+        "J9:3"
+      ]
+    },
+    {
+      "name": "I2C_SDA",
+      "nodes": [
+        "U1B:5(IO21)",
+        "J3:4",
+        "R5:1",
+        "J10:7",
+        "J9:4"
+      ]
+    },
+    {
+      "name": "BAT_IN",
+      "nodes": [
+        "J6:1",
+        "R1:1"
+      ]
+    },
+    {
+      "name": "BAT_SENSE",
+      "nodes": [
+        "R1:2",
+        "R2:1",
+        "C1:1",
+        "U1A:3(VN/IO39)"
+      ]
+    },
+    {
+      "name": "EXP_IO16",
+      "nodes": [
+        "J10:9",
+        "U1B:10(RX2/IO16)"
+      ]
+    },
+    {
+      "name": "EXP_IO17",
+      "nodes": [
+        "J10:10",
+        "U1B:9(TX2/IO17)"
+      ]
+    },
+    {
+      "name": "EXP_IO32",
+      "nodes": [
+        "J10:11",
+        "U1A:6(IO32)"
+      ]
+    },
+    {
+      "name": "EXP_IO36",
+      "nodes": [
+        "J10:12",
+        "U1A:2(VP/IO36)"
+      ]
+    },
+    {
+      "name": "EXP_IO34",
+      "nodes": [
+        "J10:13",
+        "U1A:4(IO34)"
+      ]
+    },
+    {
+      "name": "EXP_IO35",
+      "nodes": [
+        "J10:14",
+        "U1A:5(IO35)"
+      ]
+    },
+    {
+      "name": "EXP_IO4",
+      "nodes": [
+        "J10:15",
+        "U1B:11(IO4)"
+      ]
+    },
+    {
+      "name": "EXP_IO5",
+      "nodes": [
+        "J10:16",
+        "U1B:8(IO5)"
+      ]
+    },
+    {
+      "name": "EXP_IO18",
+      "nodes": [
+        "J10:17",
+        "U1B:7(IO18)"
+      ]
+    },
+    {
+      "name": "EXP_IO19",
+      "nodes": [
+        "J10:18",
+        "U1B:6(IO19)"
+      ]
+    },
+    {
+      "name": "EXP_IO23",
+      "nodes": [
+        "J10:19",
+        "U1B:1(IO23)"
+      ]
+    },
+    {
+      "name": "EXP_IO13",
+      "nodes": [
+        "J10:20",
+        "U1A:13(IO13)"
+      ]
+    },
+    {
+      "name": "EXP_IO14",
+      "nodes": [
+        "J10:21",
+        "U1A:11(IO14)"
+      ]
+    },
+    {
+      "name": "EXP_IO15",
+      "nodes": [
+        "J10:22",
+        "U1B:13(IO15)"
+      ]
+    },
+    {
+      "name": "EXP_IO2",
+      "nodes": [
+        "J10:23",
+        "U1B:12(IO2)"
+      ]
+    },
+    {
+      "name": "EXP_IO12",
+      "nodes": [
+        "J10:24",
+        "U1A:12(IO12)"
+      ]
+    },
+    {
+      "name": "LAMP_PWM",
+      "nodes": [
+        "U1A:10(IO27)",
+        "R6:1"
+      ]
+    },
+    {
+      "name": "LAMP_GATE",
+      "nodes": [
+        "R6:2",
+        "R7:1",
+        "Q1:1(G)"
+      ]
+    },
+    {
+      "name": "LAMP_N",
+      "nodes": [
+        "Q1:3(D)",
+        "J8:4",
+        "D1:2(A)"
+      ]
+    },
+    {
+      "name": "USB_DCP",
+      "nodes": [
+        "J8:2",
+        "J8:3"
+      ]
+    },
+    {
+      "name": "UPS_KEY",
+      "nodes": [
+        "SW1:1",
+        "J11:1",
+        "J12:1"
+      ]
+    },
+    {
+      "name": "USB_DCP2",
+      "nodes": [
+        "J13:2",
+        "J13:3"
+      ]
+    },
+    {
+      "name": "PUMP_CTRL",
+      "nodes": [
+        "U1A:9(IO26)",
+        "J4:3",
+        "R8:1"
+      ]
+    },
+    {
+      "name": "PUMP_GATE",
+      "nodes": [
+        "R8:2",
+        "R9:1",
+        "Q2:1(G)"
+      ]
+    },
+    {
+      "name": "PUMP_N",
+      "nodes": [
+        "J13:4(GND)",
+        "Q2:3(D)",
+        "D2:2(A)",
+        "J7:2(NO)"
+      ]
+    }
+  ],
+  "ups_board": {
+    "model": "VCC-GND YD-UPS-IP5306（60x37mm，4 孔 32x30mm）",
+    "mounting": "装在本板背面，元件面朝上，M3 铜柱 12mm；孔位见 place_pcb.js upsHoles；先装充放电板再插 ESP32",
+    "wiring": [
+      "UPS 2x4 排针 5V（两针并联）→ J5 +",
+      "UPS 2x4 排针 GND（两针并联）→ J5 −",
+      "UPS 6 针排针 BAT+ → J6 BAT+",
+      "UPS 6 针排针 G → J6 GND",
+      "UPS 4 针排针 KEY → J11 KEY",
+      "UPS 4 针排针 GND → J11 GND",
+      "18650 电池 → UPS PH2.0 电池插座；充电走 UPS 的 Type-C",
+      "外壳电源按钮 → J12（与板载 SW1 并联）"
+    ],
+    "limits": [
+      "IP5306 5V 最大约 2.1A：水泵+补光灯+ESP32 同开会超，固件需在浇水时暂停补光灯",
+      "负载 <约45mA 持续约32s 会自动关断输出：深度睡眠版固件需另行处理"
+    ]
+  },
+  "solar": {
+    "chain": "太阳能板 → 太阳能充电板 → 充放电板 VIN/G（6 针排针）",
+    "caution": "太阳能充电板必须输出 5V（USB 或 OUT 5V）；若它是直接给锂电池充电的类型（CN3791/CN3065，标 BAT+/BAT−），不能接 IP5306 的 VIN，两个充电芯片会争夺同一节电池"
+  }
+}
