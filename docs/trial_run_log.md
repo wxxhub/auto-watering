@@ -19,3 +19,15 @@
 | 2026-12-20 17:38 | 在线(MQTT) | 3.84V (60%) | 63.5% (2275) | 3100/1800 | Normal | 关 / 1/5 | -71 dBm | 0 min | 深睡开(1800s) | MQTT自动记录(before_sleep, `rst=8, wake=4`, `Sleeping(1800s)`)；累计 -0.3mV/h (-0.04%/h) |
 | 2026-12-20 18:38 | 在线(MQTT) | 3.82V (58%) | 63.2% (2279) | 3100/1800 | Normal | 关 / 0/5 | -70 dBm | 0 min | 深睡开(1800s) | MQTT自动记录(wakeup, `rst=8, wake=4`, `Idle`)；累计 -0.3mV/h (-0.04%/h) |
 | 2026-12-20 18:38 | 在线(MQTT) | 3.84V (61%) | 63.2% (2278) | 3100/1800 | Normal | 关 / 0/5 | -70 dBm | 0 min | 深睡开(1800s) | MQTT自动记录(before_sleep, `rst=8, wake=4`, `Sleeping(1800s)`)；累计 -0.2mV/h (-0.03%/h) |
+| 2026-12-20 19:37 | 在线(MQTT) | 3.81V (57%) | 63.3% (2277) | 3100/1800 | Normal | 关 / 0/5 | -74 dBm | 0 min | 深睡开(1800s) | MQTT自动记录(periodic_30m, `rst=8, wake=4`, `Idle`) |
+| 2026-12-20 19:38 | 在线(MQTT) | 3.83V (60%) | 63.1% (2280) | 3100/1800 | Normal | 关 / 0/5 | -74 dBm | 0 min | 深睡开(1800s) | MQTT自动记录(before_sleep, `rst=8, wake=4`, `Sleeping(1800s)`) |
+| 2026-12-20 20:07 | 在线(MQTT) | 3.82V (57%) | 63.2% (2278) | 3100/1800 | Normal | 关 / 0/5 | -71 dBm | 0 min | 深睡开(1800s) | MQTT自动记录(wakeup, `rst=8, wake=4`, `Idle`) |
+| 2026-12-20 20:07 | 在线(MQTT) | 3.85V (62%) | 63.3% (2277) | 3100/1800 | Normal | 关 / 0/5 | -70 dBm | 0 min | 深睡开(1800s) | MQTT自动记录(before_sleep, `rst=8, wake=4`, `Sleeping(1800s)`) |
+| 2026-12-20 20:37 | 在线(MQTT) | 3.82V (58%) | 56.4% (2367) | 3100/1800 | Normal | 关 / 0/5 | -63 dBm | 0 min | 深睡开(1800s) | MQTT自动记录(wakeup, `rst=8, wake=4`, `Idle`) |
+| 2026-12-20 20:37 | 在线(MQTT) | 3.83V (58%) | 56.8% (2362) | 3100/1800 | Normal | 关 / 0/5 | -63 dBm | 0 min | 深睡开(1800s) | MQTT自动记录(before_sleep, `rst=8, wake=4`, `Sleeping(1800s)`) |
+| 2026-12-20 21:06 | 在线(MQTT) | 3.82V (57%) | 56.6% (2364) | 3100/1800 | Normal | 关 / 0/5 | -63 dBm | 0 min | 深睡开(1800s) | MQTT自动记录(wakeup, `rst=8, wake=4`, `Idle`) |
+| 2026-12-20 21:07 | 在线(MQTT) | 3.82V (58%) | 56.2% (2369) | 3100/1800 | Normal | 关 / 0/5 | -64 dBm | 0 min | 深睡开(1800s) | MQTT自动记录(before_sleep, `rst=8, wake=4`, `Sleeping(1800s)`) |
+| 2026-12-20 21:36 | 在线(MQTT) | 3.81V (57%) | 56.5% (2365) | 3100/1800 | Normal | 关 / 0/5 | -64 dBm | 0 min | 深睡开(1800s) | MQTT自动记录(wakeup, `rst=8, wake=4`, `Idle`) |
+| 2026-12-20 21:36 | 在线(MQTT) | 3.82V (58%) | 56.5% (2366) | 3100/1800 | Normal | 关 / 0/5 | -64 dBm | 0 min | 深睡开(1800s) | MQTT自动记录(before_sleep, `rst=8, wake=4`, `Sleeping(1800s)`) |
+| 2026-12-20 22:06 | 在线(MQTT) | 3.81V (56%) | 56.5% (2366) | 3100/1800 | Normal | 关 / 0/5 | -63 dBm | 0 min | 深睡开(1800s) | MQTT自动记录(wakeup, `rst=8, wake=4`, `Idle`) |
+| 2026-12-20 22:06 | 在线(MQTT) | 3.83V (59%) | 56.5% (2366) | 3100/1800 | Normal | 关 / 0/5 | -64 dBm | 0 min | 深睡开(1800s) | MQTT自动记录(before_sleep, `rst=8, wake=4`, `Sleeping(1800s)`) |
