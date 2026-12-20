@@ -13,6 +13,7 @@ pub struct Location {
 }
 
 /// 调试用：GET 任意 http(s) URL，返回 (状态码, 前 2KB 正文)。供串口控制台自测。
+#[allow(dead_code)]
 pub fn fetch_url(url: &str) -> Result<(u16, String)> {
     let mut client = HttpClient::wrap(EspHttpConnection::new(&HttpCliConfig {
         crt_bundle_attach: Some(esp_idf_svc::sys::esp_crt_bundle_attach),
@@ -73,6 +74,7 @@ pub fn locate() -> Result<Location> {
 pub struct Weather {
     pub temp_c: f32,
     pub rain_mm: f32,
+    #[allow(dead_code)]
     pub code: u16,
     pub desc: String,
 }

@@ -16,3 +16,7 @@ sdkconfig
 # macOS
 .DS_Store
 ota/*.bin
+
+# 本地运行态缓存与 MQTT 持久化数据库
+docs/.last_mqtt_state.json
+docs/mosquitto.db
