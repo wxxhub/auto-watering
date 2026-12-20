@@ -634,6 +634,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <option value="all">全部事件</option>
           <option value="wakeup">深睡唤醒 (wakeup)</option>
           <option value="before_sleep">入睡前 (before_sleep)</option>
+          <option value="backfill">断网补报 (backfill)</option>
           <option value="watered">浇水事件</option>
           <option value="alert">异常 / 离线</option>
         </select>
@@ -1035,6 +1036,7 @@ function renderTable(records) {
   const rev = [...records].reverse().filter(r => {
     if (f === "wakeup" && r.reason !== "wakeup") return false;
     if (f === "before_sleep" && r.reason !== "before_sleep") return false;
+    if (f === "backfill" && r.reason !== "backfill") return false;
     if (f === "watered" && !(r.reason === "watered" || r.pump_on === 1)) return false;
     if (f === "alert" && !(r.online === 0 || (r.battery_v != null && r.battery_v < 3.4) || r.probe_ok === false)) return false;
     if (q) {
@@ -1050,7 +1052,7 @@ function renderTable(records) {
     const batTxt = r.battery_v != null ? `${r.battery_v.toFixed(3)}V (${r.battery_pct ?? "—"}%)` : "—";
     const chgCls = r.charge_state === "Charging" ? "pill-blue" : r.charge_state === "Full" ? "pill-green" : "pill-muted";
     const chgTxt = r.charge_state || "—";
-    const evCls = r.online === 0 ? "pill-red" : r.reason === "wakeup" ? "pill-green" : r.reason === "watered" ? "pill-blue" : "pill-muted";
+    const evCls = r.online === 0 ? "pill-red" : r.reason === "backfill" ? "pill-amber" : r.reason === "wakeup" ? "pill-green" : r.reason === "watered" ? "pill-blue" : "pill-muted";
     const moistTxt = r.moisture_pct != null ? `${r.moisture_pct.toFixed(1)}% (${r.moisture_raw ?? "—"})` : "—";
     return `<tr>
       <td>${fmtTime(r.epoch)}</td>

@@ -40,7 +40,7 @@ use esp_idf_svc::hal::gpio::{Gpio25, Gpio26, Input, InputOutput, PinDriver, Pull
 use esp_idf_svc::hal::i2c::{I2cConfig, I2cDriver};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::prelude::*;
-use esp_idf_svc::mqtt::client::{EspMqttClient, MqttClientConfiguration, QoS};
+use esp_idf_svc::mqtt::client::{EspMqttClient, EventPayload, MqttClientConfiguration, QoS};
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs};
 use esp_idf_svc::wifi::{BlockingWifi, EspWifi};
 
@@ -89,6 +89,171 @@ const SOIL_RAW_MAX_VALID: u16 = 4000;
 const WEATHER_REFRESH_SECS: u64 = 6 * 3600;
 /// MQTT 空闲心跳上报周期（秒）：从 2s 降至 60s 砍掉 97% 射频发包；状态变化（水泵/充电/低电/水位等）仍立刻推送。
 const MQTT_HEARTBEAT_SECS: u64 = 60;
+
+/// 离线缓存最大条数（每条 24 字节，48 条 ≈ 1.15 KB，可覆盖 24 小时 30 分钟周期全断网缓存）。
+const MAX_PENDING_SAMPLES: usize = 48;
+const NVS_PENDING_KEY: &str = "pend_log";
+
+/// 单条断网缓存遥测记录（固定 24 字节小端编码，存入 NVS 跨深睡/掉电不丢）。
+#[derive(Clone, Copy, Debug)]
+struct PendingSample {
+    ts_unix: u64,
+    bat_mv: u16,
+    bat_pct: u8,
+    charge_state: u8, // 0=Discharging, 1=Charging, 2=Full
+    moisture_raw: u16,
+    moisture_x10: u16, // 0..1000
+    flags: u8,         // b0=probe_ok b1=water_ok b2=pump_on b3=low_lock b4=sleep_en b5=chrg b6=done b7=src_j6
+    daily_count: u8,
+    rssi: i8,
+    rst_code: u8,
+    wake_code: u8,
+    sleep_mins: u16,
+    _pad: u8,
+}
+
+impl PendingSample {
+    const SIZE: usize = 24;
+
+    fn to_bytes(self) -> [u8; Self::SIZE] {
+        let mut b = [0u8; Self::SIZE];
+        b[0..8].copy_from_slice(&self.ts_unix.to_le_bytes());
+        b[8..10].copy_from_slice(&self.bat_mv.to_le_bytes());
+        b[10] = self.bat_pct;
+        b[11] = self.charge_state;
+        b[12..14].copy_from_slice(&self.moisture_raw.to_le_bytes());
+        b[14..16].copy_from_slice(&self.moisture_x10.to_le_bytes());
+        b[16] = self.flags;
+        b[17] = self.daily_count;
+        b[18] = self.rssi as u8;
+        b[19] = self.rst_code;
+        b[20] = self.wake_code;
+        b[21..23].copy_from_slice(&self.sleep_mins.to_le_bytes());
+        b[23] = self._pad;
+        b
+    }
+
+    fn from_bytes(b: &[u8]) -> Option<Self> {
+        if b.len() != Self::SIZE {
+            return None;
+        }
+        Some(Self {
+            ts_unix: u64::from_le_bytes(b[0..8].try_into().ok()?),
+            bat_mv: u16::from_le_bytes(b[8..10].try_into().ok()?),
+            bat_pct: b[10],
+            charge_state: b[11],
+            moisture_raw: u16::from_le_bytes(b[12..14].try_into().ok()?),
+            moisture_x10: u16::from_le_bytes(b[14..16].try_into().ok()?),
+            flags: b[16],
+            daily_count: b[17],
+            rssi: b[18] as i8,
+            rst_code: b[19],
+            wake_code: b[20],
+            sleep_mins: u16::from_le_bytes(b[21..23].try_into().ok()?),
+            _pad: b[23],
+        })
+    }
+
+    fn to_backfill_json(&self) -> String {
+        let chg_str = match self.charge_state {
+            1 => "Charging",
+            2 => "Full",
+            _ => "Discharging",
+        };
+        let probe_ok = (self.flags & 1) != 0;
+        let water_ok = (self.flags & 2) != 0;
+        let pump_on = (self.flags & 4) != 0;
+        let low_lock = (self.flags & 8) != 0;
+        let sleep_en = (self.flags & 16) != 0;
+        let chrg_pin = (self.flags & 32) != 0;
+        let done_pin = (self.flags & 64) != 0;
+        let src = if (self.flags & 128) != 0 { "J6" } else { "J12" };
+        let bat_v = if self.bat_mv > 0 {
+            format!("{:.3}", self.bat_mv as f32 / 1000.0)
+        } else {
+            "null".to_string()
+        };
+        let bat_p = if self.bat_mv > 0 {
+            format!("{}", self.bat_pct)
+        } else {
+            "null".to_string()
+        };
+        let rssi_s = if self.rssi != 0 {
+            format!("{}", self.rssi)
+        } else {
+            "null".to_string()
+        };
+        let sleep_s = (self.sleep_mins as u64) * 60;
+        format!(
+            concat!(
+                "{{\"backfill\":true,\"ts_unix\":{},\"version\":\"{}\",",
+                "\"battery\":{{\"voltage\":{},\"percent\":{},\"charge_state\":\"{}\",",
+                "\"chrg_pin\":{},\"done_pin\":{},\"low_lock\":{},\"src\":\"{}\"}},",
+                "\"moisture\":{:.3},\"moisture_raw\":{},\"probe_ok\":{},",
+                "\"level\":\"{}\",\"pump_on\":{},\"daily_count\":{},\"daily_limit\":5,",
+                "\"rssi\":{},\"uptime_s\":20,",
+                "\"sleep\":{{\"enabled\":{},\"sleep_secs\":{},\"modem_sleep\":true}},",
+                "\"state\":\"Sleeping({}s)\",\"reset_reason\":\"rst={}, wake={}\"}}"
+            ),
+            self.ts_unix,
+            VERSION,
+            bat_v,
+            bat_p,
+            chg_str,
+            chrg_pin,
+            done_pin,
+            low_lock,
+            src,
+            self.moisture_x10 as f32 / 1000.0,
+            self.moisture_raw,
+            probe_ok,
+            if water_ok { "Normal" } else { "Low" },
+            pump_on,
+            self.daily_count,
+            rssi_s,
+            sleep_en,
+            sleep_s,
+            sleep_s,
+            self.rst_code,
+            self.wake_code,
+        )
+    }
+}
+
+fn load_pending_samples(nvs_part: &EspDefaultNvsPartition) -> Vec<PendingSample> {
+    let Ok(nvs) = EspNvs::new(nvs_part.clone(), "watering", false) else {
+        return Vec::new();
+    };
+    let Ok(Some(len)) = nvs.blob_len(NVS_PENDING_KEY) else {
+        return Vec::new();
+    };
+    if len == 0 || len > MAX_PENDING_SAMPLES * PendingSample::SIZE || len % PendingSample::SIZE != 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; len];
+    if nvs.get_blob(NVS_PENDING_KEY, &mut buf).ok().flatten().is_none() {
+        return Vec::new();
+    }
+    buf.chunks_exact(PendingSample::SIZE)
+        .filter_map(PendingSample::from_bytes)
+        .collect()
+}
+
+fn save_pending_samples(nvs_part: &EspDefaultNvsPartition, items: &[PendingSample]) {
+    let Ok(mut nvs) = EspNvs::new(nvs_part.clone(), "watering", true) else {
+        return;
+    };
+    if items.is_empty() {
+        let _ = nvs.remove(NVS_PENDING_KEY);
+        return;
+    }
+    let start = items.len().saturating_sub(MAX_PENDING_SAMPLES);
+    let mut buf = Vec::with_capacity((items.len() - start) * PendingSample::SIZE);
+    for s in &items[start..] {
+        buf.extend_from_slice(&s.to_bytes());
+    }
+    let _ = nvs.set_blob(NVS_PENDING_KEY, &buf);
+}
 
 /// 远程日志环形缓冲区最大行数。
 const LOG_RING_CAPACITY: usize = 60;
@@ -985,8 +1150,22 @@ fn main() -> Result<()> {
         ));
     }
 
-    // —— MQTT（非阻塞）——
+    // —— MQTT（非阻塞 + QoS1 PUBACK 确认 + 断网缓存补报）——
     let mut mqtt_client = None;
+    let mqtt_connected = Arc::new(AtomicBool::new(false));
+    let mqtt_acked_ids: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut pending_samples = load_pending_samples(&nvs_partition);
+    if !pending_samples.is_empty() {
+        logs.push(format!(
+            "[cache] loaded {} pending offline samples from NVS",
+            pending_samples.len()
+        ));
+    }
+    let mut backfill_inflight: Vec<(u32, usize)> = Vec::new();
+    let mut backfill_started = false;
+    let mut live_pub_ids: Vec<u32> = Vec::new();
+    let mut live_pub_confirmed = false;
+
     if wifi_ok {
         let mqtt_cfg = MqttClientConfiguration {
             client_id: Some("watering_device"),
@@ -994,8 +1173,28 @@ fn main() -> Result<()> {
         };
         match EspMqttClient::new("mqtt://192.168.31.47:1883", &mqtt_cfg) {
             Ok((mut client, mut conn)) => {
+                let conn_flag = mqtt_connected.clone();
+                let acks = mqtt_acked_ids.clone();
                 std::thread::spawn(move || {
-                    while let Ok(_event) = conn.next() {}
+                    while let Ok(event) = conn.next() {
+                        match event.payload() {
+                            EventPayload::Connected(_) => {
+                                conn_flag.store(true, Ordering::Relaxed);
+                            }
+                            EventPayload::Disconnected => {
+                                conn_flag.store(false, Ordering::Relaxed);
+                            }
+                            EventPayload::Published(msg_id) => {
+                                let mut a = acks.lock().unwrap();
+                                a.push(msg_id);
+                                if a.len() > 128 {
+                                    let drain = a.len() - 128;
+                                    a.drain(0..drain);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 });
                 let cap_json = r#"{"type": "smart_watering", "capabilities": ["moisture_sensor", "water_pump", "battery_monitor"], "commands": {"pump": ["on", "off", "auto"], "set_pump_duration": "number"}}"#;
                 let _ = client.enqueue(
@@ -1454,7 +1653,55 @@ fn main() -> Result<()> {
                     s.battery_pct = None;
                 }
             }
-            // MQTT 省电上报：首次/状态变化立即推，空闲时每 60s 心跳一次（射频发包降 97%）
+            // 检查 MQTT QoS1 确认：追踪实时上报是否成功，以及补报队列是否全部被 broker 确认
+            {
+                let acks = mqtt_acked_ids.lock().unwrap();
+                if !live_pub_confirmed && live_pub_ids.iter().any(|id| acks.contains(id)) {
+                    live_pub_confirmed = true;
+                }
+                if !backfill_inflight.is_empty() {
+                    let mut acked_indices = Vec::new();
+                    for &(mid, idx) in &backfill_inflight {
+                        if acks.contains(&mid) {
+                            acked_indices.push(idx);
+                        }
+                    }
+                    if acked_indices.len() == backfill_inflight.len() {
+                        let flushed = pending_samples.len();
+                        pending_samples.clear();
+                        backfill_inflight.clear();
+                        save_pending_samples(&nvs_partition, &pending_samples);
+                        logs.push(format!("[cache] backfilled {flushed} offline samples -> NVS cleared"));
+                    }
+                }
+            }
+
+            // 连上 MQTT 后立即按原时间戳补发 NVS 中缓存的历史失败样本（QoS1 确认后才清空）
+            if !backfill_started
+                && !pending_samples.is_empty()
+                && mqtt_connected.load(Ordering::Relaxed)
+            {
+                if let Some(client) = mqtt_client.as_mut() {
+                    backfill_started = true;
+                    for (idx, sample) in pending_samples.iter().enumerate() {
+                        let js = sample.to_backfill_json();
+                        if let Ok(mid) = client.enqueue(
+                            "devices/watering/backfill",
+                            QoS::AtLeastOnce,
+                            false,
+                            js.as_bytes(),
+                        ) {
+                            backfill_inflight.push((mid, idx));
+                        }
+                    }
+                    logs.push(format!(
+                        "[cache] enqueued {} offline samples for backfill",
+                        backfill_inflight.len()
+                    ));
+                }
+            }
+
+            // MQTT 省电上报：首次/状态变化立即推，空闲时每 60s 心跳一次（QoS1 确保送达）
             let mqtt_sig = (
                 pump_on_now,
                 controller.daily_count(),
@@ -1472,12 +1719,14 @@ fn main() -> Result<()> {
             if mqtt_due {
                 if let Some(client) = mqtt_client.as_mut() {
                     let json = web::render_json(&state.lock().unwrap());
-                    let _ = client.enqueue(
+                    if let Ok(mid) = client.enqueue(
                         "devices/watering/state",
-                        QoS::AtMostOnce,
+                        QoS::AtLeastOnce,
                         true,
                         json.as_bytes(),
-                    );
+                    ) {
+                        live_pub_ids.push(mid);
+                    }
                     last_mqtt_pub = Some(Instant::now());
                     last_mqtt_sig = Some(mqtt_sig);
                 }
@@ -1733,7 +1982,9 @@ fn main() -> Result<()> {
     if let Some(d) = oled.as_mut() {
         display::set_on(d, false);
     }
-    // 入睡前推送一条带 retain 的最终状态到 MQTT，供休眠期间查询与耗电记录
+    // 入睡前推送一条带 retain 的最终状态到 MQTT（QoS1），等待 broker PUBACK；
+    // 若整轮唤醒均未收到 broker 确认（断网 / 路由器抖动 / Mac 休眠），则把本条采样持久化到 NVS，等下次连网一起补报！
+    let mut final_mid: Option<u32> = None;
     if let Some(client) = mqtt_client.as_mut() {
         {
             let mut s = state.lock().unwrap();
@@ -1746,13 +1997,88 @@ fn main() -> Result<()> {
             };
         }
         let json = web::render_json(&state.lock().unwrap());
-        let _ = client.enqueue(
+        if let Ok(mid) = client.enqueue(
             "devices/watering/state",
-            QoS::AtMostOnce,
+            QoS::AtLeastOnce,
             true,
             json.as_bytes(),
-        );
+        ) {
+            final_mid = Some(mid);
+            live_pub_ids.push(mid);
+        }
+        // 最多等 1200ms 等待 broker PUBACK（正常局域网 ~40ms 即确认返回）
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_millis(1200) {
+            let acks = mqtt_acked_ids.lock().unwrap();
+            let final_ok = final_mid.map(|m| acks.contains(&m)).unwrap_or(false);
+            let backfill_ok = backfill_inflight.is_empty()
+                || backfill_inflight.iter().all(|(m, _)| acks.contains(m));
+            if final_ok {
+                live_pub_confirmed = true;
+            }
+            if !backfill_inflight.is_empty() && backfill_ok {
+                let flushed = pending_samples.len();
+                pending_samples.clear();
+                backfill_inflight.clear();
+                save_pending_samples(&nvs_partition, &pending_samples);
+                logs.push(format!("[cache] backfilled {flushed} offline samples before sleep"));
+            }
+            if final_ok && backfill_ok {
+                break;
+            }
+            drop(acks);
+            thread::sleep(Duration::from_millis(50));
+        }
     }
+
+    if !live_pub_confirmed {
+        let unix_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_secs();
+        let st = state.lock().unwrap();
+        let mut flags: u8 = 0;
+        if st.probe_ok { flags |= 1; }
+        if st.level == "Normal" { flags |= 2; }
+        if st.pump_on { flags |= 4; }
+        if st.batt_low_lock { flags |= 8; }
+        if st.sleep_enabled { flags |= 16; }
+        if st.chrg_pin { flags |= 32; }
+        if st.done_pin { flags |= 64; }
+        if st.batt_src == "J6" { flags |= 128; }
+        let sample = PendingSample {
+            ts_unix: unix_s,
+            bat_mv: st.battery_v.map(|v| (v * 1000.0).round().clamp(0.0, 65000.0) as u16).unwrap_or(0),
+            bat_pct: st.battery_pct.unwrap_or(0),
+            charge_state: match st.charge_state.as_str() {
+                "Charging" => 1,
+                "Full" => 2,
+                _ => 0,
+            },
+            moisture_raw: st.moisture_raw,
+            moisture_x10: (st.moisture * 1000.0).round().clamp(0.0, 1000.0) as u16,
+            flags,
+            daily_count: st.daily_count.min(255) as u8,
+            rssi: st.rssi.unwrap_or(0).clamp(-127, 0) as i8,
+            rst_code: reason as u8,
+            wake_code: wakeup as u8,
+            sleep_mins: (sleep_target_secs / 60).min(65535) as u16,
+            _pad: 0,
+        };
+        drop(st);
+        pending_samples.push(sample);
+        if pending_samples.len() > MAX_PENDING_SAMPLES {
+            let drop_n = pending_samples.len() - MAX_PENDING_SAMPLES;
+            pending_samples.drain(0..drop_n);
+        }
+        save_pending_samples(&nvs_partition, &pending_samples);
+        logs.push(format!(
+            "[cache] MQTT upload failed -> stored sample in NVS (pending={}/{})",
+            pending_samples.len(),
+            MAX_PENDING_SAMPLES
+        ));
+    }
+
     logs.push(format!(
         "[sleep] entering {} for {}s (OLED off, count={})",
         if low_batt_shutdown {
@@ -1763,6 +2089,6 @@ fn main() -> Result<()> {
         sleep_target_secs,
         controller.daily_count()
     ));
-    thread::sleep(Duration::from_millis(400));
+    thread::sleep(Duration::from_millis(120));
     unsafe { esp_idf_svc::sys::esp_deep_sleep(sleep_target_secs * 1_000_000) }
 }

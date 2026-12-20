@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-轻量 MQTT 遥测采集脚本：订阅本机 Mosquitto 的 devices/watering/state，
-在深睡唤醒、入睡前、水泵动作、或常在线间隔 >= 30 分钟时自动记录到
-docs/trial_telemetry.csv 与 docs/trial_run_log.md。
+轻量 MQTT 遥测采集脚本：订阅本机 Mosquitto 的：
+  - devices/watering/state（实时状态：唤醒 / 入睡前 / 浇水 / 30min 心跳）
+  - devices/watering/backfill（断网缓存补报：按设备端原采样时间戳写回历史）
+自动落盘到 docs/trial_telemetry.csv、docs/telemetry_events.jsonl 与 docs/trial_run_log.md。
 """
 import datetime
 import json
 import os
 import subprocess
-import sys
 import time
+from typing import Optional, Set
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CSV_PATH = os.path.join(REPO, "docs", "trial_telemetry.csv")
@@ -17,18 +18,34 @@ MD_PATH = os.path.join(REPO, "docs", "trial_run_log.md")
 JSONL_PATH = os.path.join(REPO, "docs", "telemetry_events.jsonl")
 STATE_CACHE = os.path.join(REPO, "docs", ".last_mqtt_state.json")
 
-BASELINE_V = 3.922
-BASELINE_PCT = 72
-BASELINE_TS = datetime.datetime.fromisoformat("2026-12-06T18:59:44+08:00")
+TZ_CN = datetime.timezone(datetime.timedelta(hours=8))
 
 last_write_ts = 0.0
 last_uptime = -1
 last_state = ""
 last_count = -1
+seen_backfill_ts: Set[int] = set()
 
 
-def append_record(j: dict, reason: str):
-    now = datetime.datetime.now().astimezone()
+def load_seen_timestamps():
+    if not os.path.exists(CSV_PATH):
+        return
+    try:
+        with open(CSV_PATH, "r", encoding="utf-8", errors="replace") as f:
+            next(f, None)
+            for line in f:
+                ts_s = line.split(",", 1)[0].strip()
+                try:
+                    dt = datetime.datetime.fromisoformat(ts_s)
+                    seen_backfill_ts.add(int(dt.timestamp()))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def append_record(j: dict, reason: str, override_dt: Optional[datetime.datetime] = None):
+    now = override_dt if override_dt is not None else datetime.datetime.now(TZ_CN)
     ts_iso = now.strftime("%Y-%m-%dT%H:%M:%S+08:00")
     ts_short = now.strftime("%Y-%m-%d %H:%M")
 
@@ -44,7 +61,8 @@ def append_record(j: dict, reason: str):
     pump_on = 1 if j.get("pump_on") else 0
     dc = j.get("daily_count") or 0
     dl = j.get("daily_limit") or 5
-    rssi = j.get("rssi") or ""
+    rssi = j.get("rssi")
+    rssi_csv = "" if rssi is None else str(rssi)
     up = int(j.get("uptime_s") or 0)
     slp = j.get("sleep") or {}
     slp_en = 1 if slp.get("enabled") else 0
@@ -58,10 +76,9 @@ def append_record(j: dict, reason: str):
 
     with open(CSV_PATH, "a", encoding="utf-8") as f:
         f.write(
-            f"{ts_iso},1,{bv_s},{bp_s},{moist:.1f},{raw},{dry},{wet},{lvl},{pump_on},{dc},{rssi},{up},{slp_en},{modem},,200,{note}\n"
+            f"{ts_iso},1,{bv_s},{bp_s},{moist:.1f},{raw},{dry},{wet},{lvl},{pump_on},{dc},{rssi_csv},{up},{slp_en},{modem},,200,{note}\n"
         )
 
-    # 同步写入完整 JSONL（包含充放电状态、CHRG/DONE、探头健康、电压源、天气等丰富字段供 Grafana 面板展示）
     ev = {
         "ts": ts_iso,
         "reason": reason,
@@ -95,41 +112,61 @@ def append_record(j: dict, reason: str):
     with open(JSONL_PATH, "a", encoding="utf-8") as f:
         f.write(json.dumps(ev, ensure_ascii=False) + "\n")
 
-    hours = max((now - BASELINE_TS).total_seconds() / 3600.0, 0.1)
-    rate_txt = ""
-    if isinstance(bv, (int, float)) and bp is not None:
-        mv_h = (bv - BASELINE_V) * 1000.0 / hours
-        pct_h = (bp - BASELINE_PCT) / hours
-        rate_txt = f"；累计 {mv_h:.1f}mV/h ({pct_h:.2f}%/h)"
-
     bat_md = f"{bv:.2f}V ({bp}%)" if isinstance(bv, (int, float)) else "—"
     slp_md = f"深睡开({slp.get('sleep_secs',1800)}s)" if slp_en else "轻省电(深睡关)"
     pump_md = f"{'开' if pump_on else '关'} / {dc}/{dl}"
+    rssi_md = f"{rssi} dBm" if rssi is not None else "offline"
 
     with open(MD_PATH, "a", encoding="utf-8") as f:
         f.write(
-            f"| {ts_short} | 在线(MQTT) | {bat_md} | {moist:.1f}% ({raw}) | {dry}/{wet} | {lvl} | {pump_md} | {rssi} dBm | {up//60} min | {slp_md} | MQTT自动记录({reason}, `{rr}`, `{state_str}`){rate_txt} |\n"
+            f"| {ts_short} | {'补报(NVS)' if reason == 'backfill' else '在线(MQTT)'} | {bat_md} | {moist:.1f}% ({raw}) | {dry}/{wet} | {lvl} | {pump_md} | {rssi_md} | {up//60} min | {slp_md} | MQTT自动记录({reason}, `{rr}`, `{state_str}`) |\n"
         )
 
+    seen_backfill_ts.add(int(now.timestamp()))
     print(f"[{ts_short}] recorded ({reason}): bat={bat_md} moist={moist:.1f}%({raw}) up={up}s state={state_str}", flush=True)
 
 
 def main():
     global last_write_ts, last_uptime, last_state, last_count
-    cmd = ["/opt/homebrew/bin/mosquitto_sub", "-R", "-h", "127.0.0.1", "-t", "devices/watering/state"]
+    load_seen_timestamps()
+    cmd = [
+        "/opt/homebrew/bin/mosquitto_sub",
+        "-R",
+        "-v",
+        "-h",
+        "127.0.0.1",
+        "-t",
+        "devices/watering/state",
+        "-t",
+        "devices/watering/backfill",
+    ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert proc.stdout is not None
     for line in proc.stdout:
         line = line.strip()
-        if not line.startswith("{"):
+        if " {" not in line:
             continue
+        topic, payload = line.split(" ", 1)
         try:
-            j = json.loads(line)
+            j = json.loads(payload)
         except Exception:
             continue
 
-        # 始终刷新最新快照文件，方便巡检脚本随时读取（即使设备正在深睡）
-        now_iso = datetime.datetime.now().astimezone().isoformat()
+        if topic == "devices/watering/backfill":
+            ts_unix = j.get("ts_unix")
+            if isinstance(ts_unix, (int, float)) and ts_unix > 1_700_000_000:
+                ts_int = int(ts_unix)
+                # 5 秒容差内去重，避免重复补报写双份
+                if any(abs(ts_int - s) <= 5 for s in seen_backfill_ts):
+                    continue
+                orig_dt = datetime.datetime.fromtimestamp(ts_int, tz=TZ_CN)
+                append_record(j, "backfill", override_dt=orig_dt)
+            else:
+                append_record(j, "backfill")
+            continue
+
+        # 实时状态：始终刷新最新快照文件，方便巡检与看板读取（即使设备正在深睡）
+        now_iso = datetime.datetime.now(TZ_CN).isoformat()
         with open(STATE_CACHE, "w", encoding="utf-8") as f:
             json.dump({"received_at": now_iso, "data": j}, f, ensure_ascii=False, indent=2)
 
@@ -146,7 +183,7 @@ def main():
             reason = "wakeup"
         elif last_count >= 0 and dc != last_count:
             reason = "watered"
-        elif now_ts - last_write_ts >= 1800:
+        elif now_ts - last_write_ts >= 1500:
             reason = "periodic_30m"
 
         if reason:
