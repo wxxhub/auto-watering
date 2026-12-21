@@ -19,7 +19,7 @@ import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO = os.environ.get("WATERING_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CSV_PATH = os.path.join(REPO, "docs", "trial_telemetry.csv")
 JSONL_PATH = os.path.join(REPO, "docs", "telemetry_events.jsonl")
 STATE_CACHE = os.path.join(REPO, "docs", ".last_mqtt_state.json")
@@ -1327,6 +1327,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(data)
             else:
                 self._send(404, b"No telemetry CSV yet", "text/plain; charset=utf-8")
+        elif parsed.path.startswith("/ota/"):
+            fname = os.path.basename(parsed.path[5:])
+            ota_path = os.path.join(REPO, "ota", fname)
+            if fname.endswith(".bin") and os.path.isfile(ota_path):
+                with open(ota_path, "rb") as f:
+                    data = f.read()
+                self._send(200, data, "application/octet-stream")
+            else:
+                self._send(404, b"OTA bin not found", "text/plain; charset=utf-8")
         else:
             self._send(404, b"Not Found", "text/plain; charset=utf-8")
 

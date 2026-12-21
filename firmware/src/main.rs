@@ -56,6 +56,10 @@ const WIFI_PASS: Option<&str> = option_env!("WIFI_PASS");
 /// 深度睡眠默认时长（秒）：白天 30 分钟醒一次；夜间（21:00~07:00）自动拉长到 2 小时降频省电。
 const DEFAULT_SLEEP_SECS: u64 = 30 * 60;
 const NIGHT_SLEEP_SECS: u64 = 2 * 3600;
+/// 默认 MQTT 上报地址（可在网页或 /config?mqtt_url=... 动态修改并存 NVS；留空即关闭 MQTT）。
+const DEFAULT_MQTT_URL: &str = "mqtt://192.168.31.251:1883";
+/// 默认自动浇水湿度阈值（百分比 10~90，可在网页或 /config?moisture_threshold=40 动态修改并存 NVS）。
+const DEFAULT_MOISTURE_THRESHOLD_PCT: u64 = 40;
 /// 每次唤醒的默认醒着窗口（秒）。
 const DEFAULT_AWAKE_WINDOW_SECS: u64 = 60;
 /// OLED 自动息屏超时（秒）：开机/按键/浇水/网页访问后亮屏 30 秒自动熄灭。
@@ -338,6 +342,12 @@ pub struct ConfigUpdate {
     pub vin_gpio: Option<bool>,
     /// OLED 方向模式：0=正常, 1=水平镜像(默认), 2=倒180°, 3=180°+镜像
     pub oled_mode: Option<u8>,
+    /// MQTT 上报地址（如 mqtt://192.168.31.251:1883；空字符串表示关闭上报）
+    pub mqtt_url: Option<String>,
+    /// 自动浇水土壤湿度阈值（百分比 10~90）
+    pub moisture_threshold_pct: Option<u8>,
+    /// 夜间深睡时长（秒；21:00~07:00 生效，0 表示与白天一致）
+    pub night_sleep_secs: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -389,10 +399,13 @@ pub struct Snapshot {
     /// 休眠配置与实时倒计时
     pub sleep_enabled: bool,
     pub sleep_secs: u64,
+    pub night_sleep_secs: u64,
     pub awake_secs: u64,
     pub modem_sleep: bool,
     pub hold_awake: bool,
     pub sleep_in_s: Option<u64>,
+    pub mqtt_url: String,
+    pub moisture_threshold_pct: u8,
     pub oled_on: bool,
     pub oled_mode: u8,
 }
@@ -907,12 +920,22 @@ fn main() -> Result<()> {
         init_raw_wet,
         mut sleep_enabled,
         mut sleep_secs,
+        mut night_sleep_secs,
         mut awake_secs,
         mut modem_sleep,
         mut vin_gpio,
         mut oled_mode,
+        mut mqtt_url,
+        mut moisture_threshold_pct,
     ) = {
         let nvs = EspNvs::new(nvs_partition.clone(), "watering", true)?;
+        let mut url_buf = [0u8; 128];
+        let saved_url = nvs
+            .get_str("mqtt_url", &mut url_buf)
+            .ok()
+            .flatten()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| DEFAULT_MQTT_URL.to_string());
         (
             nvs.get_u64("pump_dur").ok().flatten().unwrap_or(30),
             nvs.get_u64("raw_dry")
@@ -929,6 +952,11 @@ fn main() -> Result<()> {
                 .flatten()
                 .unwrap_or(DEFAULT_SLEEP_SECS)
                 .clamp(30, 86400),
+            nvs.get_u64("night_s")
+                .ok()
+                .flatten()
+                .unwrap_or(NIGHT_SLEEP_SECS)
+                .min(86400),
             nvs.get_u64("awake_s")
                 .ok()
                 .flatten()
@@ -937,10 +965,16 @@ fn main() -> Result<()> {
             nvs.get_u64("modem_ps").ok().flatten().unwrap_or(1) != 0,
             nvs.get_u64("vin_gpio").ok().flatten().unwrap_or(1) != 0,
             nvs.get_u64("oled_mode").ok().flatten().unwrap_or(0) as u8 & 3,
+            saved_url,
+            nvs.get_u64("moist_thr")
+                .ok()
+                .flatten()
+                .unwrap_or(DEFAULT_MOISTURE_THRESHOLD_PCT)
+                .clamp(10, 90) as u8,
         )
     };
     logs.push(format!(
-        "[cfg] dur={pump_dur}s dry={init_raw_dry} wet={init_raw_wet} sleep={sleep_enabled}({sleep_secs}s/wake {awake_secs}s) modem_ps={modem_sleep} vin_gpio={vin_gpio} oled_mode={oled_mode}"
+        "[cfg] dur={pump_dur}s thr={moisture_threshold_pct}% dry={init_raw_dry} wet={init_raw_wet} sleep={sleep_enabled}({sleep_secs}s/night {night_sleep_secs}s/wake {awake_secs}s) mqtt={mqtt_url}"
     ));
 
     let peripherals = Peripherals::take()?;
@@ -1037,8 +1071,11 @@ fn main() -> Result<()> {
         oled_mode,
         sleep_enabled,
         sleep_secs,
+        night_sleep_secs,
         awake_secs,
         modem_sleep,
+        mqtt_url: mqtt_url.clone(),
+        moisture_threshold_pct,
         ..Default::default()
     }));
     let cfg_update = Arc::new(Mutex::new(ConfigUpdate::default()));
@@ -1166,12 +1203,12 @@ fn main() -> Result<()> {
     let mut live_pub_ids: Vec<u32> = Vec::new();
     let mut live_pub_confirmed = false;
 
-    if wifi_ok {
+    if wifi_ok && !mqtt_url.is_empty() {
         let mqtt_cfg = MqttClientConfiguration {
             client_id: Some("watering_device"),
             ..Default::default()
         };
-        match EspMqttClient::new("mqtt://192.168.31.47:1883", &mqtt_cfg) {
+        match EspMqttClient::new(&mqtt_url, &mqtt_cfg) {
             Ok((mut client, mut conn)) => {
                 let conn_flag = mqtt_connected.clone();
                 let acks = mqtt_acked_ids.clone();
@@ -1223,7 +1260,7 @@ fn main() -> Result<()> {
     let clock = SystemClock;
     let storage = NvsStorage::new(nvs_partition.clone())?;
     let config = WateringConfig {
-        moisture_threshold: 0.50,
+        moisture_threshold: moisture_threshold_pct as f32 / 100.0,
         min_watering_interval: Duration::from_secs(60 * 60),
         max_single_water_time: Duration::from_secs(pump_dur),
         soak_duration: Duration::from_secs(3 * 60),
@@ -1337,8 +1374,11 @@ fn main() -> Result<()> {
             || pending.hold_awake.is_some()
             || pending.vin_gpio.is_some()
             || pending.oled_mode.is_some()
+            || pending.mqtt_url.is_some()
+            || pending.moisture_threshold_pct.is_some()
+            || pending.night_sleep_secs.is_some()
         {
-            let nvs = EspNvs::new(nvs_partition.clone(), "watering", true).ok();
+            let mut nvs = EspNvs::new(nvs_partition.clone(), "watering", true).ok();
             if let Some(d) = pending.pump_duration_s {
                 pump_dur = d.clamp(3, 300);
                 controller.config_mut().max_single_water_time = Duration::from_secs(pump_dur);
@@ -1432,6 +1472,34 @@ fn main() -> Result<()> {
                     last_oled_reassert = Instant::now();
                 }
                 logs.push(format!("[cfg] oled_mode = {oled_mode}"));
+            }
+            if let Some(url) = pending.mqtt_url {
+                let trimmed = url.trim().to_string();
+                if trimmed.is_empty()
+                    || ((trimmed.starts_with("mqtt://") || trimmed.starts_with("mqtts://"))
+                        && trimmed.len() <= 120)
+                {
+                    mqtt_url = trimmed;
+                    if let Some(ref mut n) = nvs {
+                        let _ = n.set_str("mqtt_url", &mqtt_url);
+                    }
+                    logs.push(format!("[cfg] mqtt_url = '{mqtt_url}' (next boot/wake)"));
+                }
+            }
+            if let Some(thr) = pending.moisture_threshold_pct {
+                moisture_threshold_pct = thr.clamp(10, 90);
+                controller.config_mut().moisture_threshold = moisture_threshold_pct as f32 / 100.0;
+                if let Some(ref n) = nvs {
+                    let _ = n.set_u64("moist_thr", moisture_threshold_pct as u64);
+                }
+                logs.push(format!("[cfg] moisture_threshold = {moisture_threshold_pct}%"));
+            }
+            if let Some(ns) = pending.night_sleep_secs {
+                night_sleep_secs = if ns == 0 { 0 } else { ns.clamp(60, 86400) };
+                if let Some(ref n) = nvs {
+                    let _ = n.set_u64("night_s", night_sleep_secs);
+                }
+                logs.push(format!("[cfg] night_sleep_secs = {night_sleep_secs}s"));
             }
         }
         if let Some(test_secs) = pending.sleep_now_secs {
@@ -1633,10 +1701,13 @@ fn main() -> Result<()> {
                 s.rssi = rssi;
                 s.sleep_enabled = sleep_enabled;
                 s.sleep_secs = sleep_secs;
+                s.night_sleep_secs = night_sleep_secs;
                 s.awake_secs = awake_secs;
                 s.modem_sleep = modem_sleep;
                 s.hold_awake = hold_awake;
                 s.sleep_in_s = sleep_in_s;
+                s.mqtt_url = mqtt_url.clone();
+                s.moisture_threshold_pct = moisture_threshold_pct;
                 s.oled_on = oled_is_on;
                 s.oled_mode = oled_mode;
                 s.charge_state = charge_state.as_str().to_string();
@@ -1950,15 +2021,15 @@ fn main() -> Result<()> {
             && controller.state() != watering_core::WateringState::Watering
             && *pump_mode.lock().unwrap() == PumpMode::Auto
         {
-            // 夜间（北京时间 21:00 ~ 07:00）自动拉长深睡到 2 小时，减少 75% 夜间射频唤醒
+            // 夜间（北京时间 21:00 ~ 07:00）自动拉长深睡到 night_sleep_secs（默认 2 小时），减少 75% 夜间射频唤醒
             let unix_s = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or(Duration::ZERO)
                 .as_secs();
-            let target = if unix_s > 1_700_000_000 {
+            let target = if night_sleep_secs > 0 && unix_s > 1_700_000_000 {
                 let bj_hour = ((unix_s + 8 * 3600) % 86400) / 3600;
                 if bj_hour >= 21 || bj_hour < 7 {
-                    sleep_secs.max(NIGHT_SLEEP_SECS)
+                    sleep_secs.max(night_sleep_secs)
                 } else {
                     sleep_secs
                 }
