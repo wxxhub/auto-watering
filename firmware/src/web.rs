@@ -183,6 +183,18 @@ pub fn start(
             u.oled_mode = Some(v & 3);
             changed = true;
         }
+        if let Some(v) = query_param(&uri, "mqtt_url") {
+            u.mqtt_url = Some(url_decode(v));
+            changed = true;
+        }
+        if let Some(v) = query_param(&uri, "moisture_threshold").and_then(|x| x.parse::<u8>().ok()) {
+            u.moisture_threshold_pct = Some(v);
+            changed = true;
+        }
+        if let Some(v) = query_param(&uri, "night_sleep_secs").and_then(|x| x.parse::<u64>().ok()) {
+            u.night_sleep_secs = Some(v);
+            changed = true;
+        }
 
         if changed {
             req.into_ok_response()?.write_all(b"ok").map(|_| ())
@@ -361,11 +373,14 @@ pub fn render_json(s: &Snapshot) -> String {
         "sleep": {
             "enabled": s.sleep_enabled,
             "sleep_secs": s.sleep_secs,
+            "night_sleep_secs": s.night_sleep_secs,
             "awake_secs": s.awake_secs,
             "modem_sleep": s.modem_sleep,
             "hold_awake": s.hold_awake,
             "sleep_in_s": s.sleep_in_s,
         },
+        "mqtt_url": s.mqtt_url,
+        "moisture_threshold_pct": s.moisture_threshold_pct,
         "oled_on": s.oled_on,
         "oled_mode": s.oled_mode,
     })
@@ -475,6 +490,9 @@ pre{{background:#000;color:#9f9;padding:8px;border-radius:8px;font-size:11px;max
   <div class="r"><span>每次开启时长(秒)</span>
     <input id="pdur" class="ni" type="number" value="{pdur}" onchange="cfg('pump_duration='+this.value)">
   </div>
+  <div class="r"><span>低于此湿度自动浇水(%)</span>
+    <input id="mthr" class="ni" type="number" min="10" max="90" value="{mthr}" onchange="cfg('moisture_threshold='+this.value)">
+  </div>
   <div class="row">
     <button style="background:#e5484d;color:#fff" onclick="pump('on')">手动开</button>
     <button style="background:#888;color:#fff" onclick="pump('off')">手动关</button>
@@ -486,14 +504,15 @@ pre{{background:#000;color:#9f9;padding:8px;border-radius:8px;font-size:11px;max
   <div class="m">省电与深度睡眠（存 NVS）</div>
   <div class="r"><label><input type="checkbox" {modem_checked} onchange="cfg('modem_sleep='+(this.checked?1:0))"> Wi-Fi 轻省电（常在线，省电 ~40%）</label></div>
   <div class="r"><label><input type="checkbox" {sleep_checked} onchange="cfg('sleep_enabled='+(this.checked?1:0))"> 启用深度睡眠（省电最猛）</label></div>
-  <div class="r"><span>休眠(秒) / 唤醒窗口(秒)</span>
+  <div class="r"><span>休眠(秒) / 夜间(秒) / 唤醒(秒)</span>
     <span style="display:flex;gap:4px">
-      <input id="ss" class="ni" type="number" value="{ss}">
-      <input id="aw" class="ni" type="number" value="{aw}">
+      <input id="ss" class="ni" type="number" value="{ss}" style="width:68px">
+      <input id="ns" class="ni" type="number" value="{ns}" style="width:68px">
+      <input id="aw" class="ni" type="number" value="{aw}" style="width:54px">
     </span>
   </div>
   <div class="row">
-    <button style="background:#555;color:#fff" onclick="cfg('sleep_secs='+ss.value+'&awake_secs='+aw.value)">保存休眠时长</button>
+    <button style="background:#555;color:#fff" onclick="cfg('sleep_secs='+ss.value+'&night_sleep_secs='+ns.value+'&awake_secs='+aw.value)">保存休眠时长</button>
     {hold_btn}
   </div>
   <div class="row">
@@ -518,8 +537,16 @@ pre{{background:#000;color:#9f9;padding:8px;border-radius:8px;font-size:11px;max
 </div>
 
 <div class="c">
+  <div class="m">MQTT 上报地址（存 NVS，留空关闭，下次唤醒/重启生效）</div>
+  <input id="murl" type="text" value="{murl}" placeholder="mqtt://192.168.31.251:1883">
+  <div class="row">
+    <button style="background:#0ea5e9;color:#fff" onclick="cfg('mqtt_url='+encodeURIComponent(murl.value))">保存上报地址</button>
+  </div>
+</div>
+
+<div class="c">
   <div class="m">远程调试与固件升级（OTA）</div>
-  <input id="u" type="text" placeholder="http://192.168.31.69:8000/watering-firmware.bin">
+  <input id="u" type="text" placeholder="http://192.168.31.251:8787/ota/watering-firmware-v0.4.17.bin">
   <div class="row">
     <button onclick="ota()">无线 OTA 升级</button>
     <button style="background:#888;color:#fff" onclick="if(confirm('重启设备？'))fetch('/reboot').then(()=>setTimeout(()=>location.reload(),6000))">重启</button>
@@ -579,13 +606,40 @@ setInterval(()=>{{var a=document.activeElement;if(!a||a.tagName!='INPUT')if(!ses
         ip = s.ip,
         rst = s.reset_reason,
         pdur = s.pump_duration_s,
+        mthr = s.moisture_threshold_pct,
         modem_checked = modem_checked,
         sleep_checked = sleep_checked,
         vin_checked = vin_checked,
         ss = s.sleep_secs,
+        ns = s.night_sleep_secs,
         aw = s.awake_secs,
+        murl = s.mqtt_url,
         hold_btn = hold_btn,
         oled_txt = if s.oled_on { "亮" } else { "灭" },
         omode = s.oled_mode,
     )
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

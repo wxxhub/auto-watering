@@ -8,11 +8,15 @@
 import datetime
 import json
 import os
+import shutil
 import subprocess
 import time
 from typing import Optional, Set
 
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO = os.environ.get("WATERING_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MQTT_HOST = os.environ.get("MQTT_HOST", "127.0.0.1")
+MQTT_PORT = os.environ.get("MQTT_PORT", "1883")
+MOSQUITTO_SUB = os.environ.get("MOSQUITTO_SUB") or shutil.which("mosquitto_sub") or "/opt/homebrew/bin/mosquitto_sub"
 CSV_PATH = os.path.join(REPO, "docs", "trial_telemetry.csv")
 MD_PATH = os.path.join(REPO, "docs", "trial_run_log.md")
 JSONL_PATH = os.path.join(REPO, "docs", "telemetry_events.jsonl")
@@ -130,69 +134,74 @@ def main():
     global last_write_ts, last_uptime, last_state, last_count
     load_seen_timestamps()
     cmd = [
-        "/opt/homebrew/bin/mosquitto_sub",
+        MOSQUITTO_SUB,
         "-R",
         "-v",
         "-h",
-        "127.0.0.1",
+        MQTT_HOST,
+        "-p",
+        str(MQTT_PORT),
         "-t",
         "devices/watering/state",
         "-t",
         "devices/watering/backfill",
     ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        line = line.strip()
-        if " {" not in line:
-            continue
-        topic, payload = line.split(" ", 1)
-        try:
-            j = json.loads(payload)
-        except Exception:
-            continue
+    while True:
+        print(f"[logger] subscribing {MQTT_HOST}:{MQTT_PORT} via {MOSQUITTO_SUB}", flush=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            line = line.strip()
+            if " {" not in line:
+                continue
+            topic, payload = line.split(" ", 1)
+            try:
+                j = json.loads(payload)
+            except Exception:
+                continue
 
-        if topic == "devices/watering/backfill":
-            ts_unix = j.get("ts_unix")
-            if isinstance(ts_unix, (int, float)) and ts_unix > 1_700_000_000:
-                ts_int = int(ts_unix)
-                # 5 秒容差内去重，避免重复补报写双份
-                if any(abs(ts_int - s) <= 5 for s in seen_backfill_ts):
-                    continue
-                orig_dt = datetime.datetime.fromtimestamp(ts_int, tz=TZ_CN)
-                append_record(j, "backfill", override_dt=orig_dt)
-            else:
-                append_record(j, "backfill")
-            continue
+            if topic == "devices/watering/backfill":
+                ts_unix = j.get("ts_unix")
+                if isinstance(ts_unix, (int, float)) and ts_unix > 1_700_000_000:
+                    ts_int = int(ts_unix)
+                    if any(abs(ts_int - s) <= 5 for s in seen_backfill_ts):
+                        continue
+                    orig_dt = datetime.datetime.fromtimestamp(ts_int, tz=TZ_CN)
+                    append_record(j, "backfill", override_dt=orig_dt)
+                else:
+                    append_record(j, "backfill")
+                continue
 
-        # 实时状态：始终刷新最新快照文件，方便巡检与看板读取（即使设备正在深睡）
-        now_iso = datetime.datetime.now(TZ_CN).isoformat()
-        with open(STATE_CACHE, "w", encoding="utf-8") as f:
-            json.dump({"received_at": now_iso, "data": j}, f, ensure_ascii=False, indent=2)
+            now_iso = datetime.datetime.now(TZ_CN).isoformat()
+            with open(STATE_CACHE, "w", encoding="utf-8") as f:
+                json.dump({"received_at": now_iso, "data": j}, f, ensure_ascii=False, indent=2)
 
-        now_ts = time.time()
-        up = int(j.get("uptime_s") or 0)
-        st = str(j.get("state") or "")
-        dc = int(j.get("daily_count") or 0)
+            now_ts = time.time()
+            up = int(j.get("uptime_s") or 0)
+            st = str(j.get("state") or "")
+            dc = int(j.get("daily_count") or 0)
 
-        reason = None
-        if st.startswith("Sleeping"):
-            if st != last_state or now_ts - last_write_ts > 30:
-                reason = "before_sleep"
-        elif last_uptime >= 0 and up < last_uptime:
-            reason = "wakeup"
-        elif last_count >= 0 and dc != last_count:
-            reason = "watered"
-        elif now_ts - last_write_ts >= 1500:
-            reason = "periodic_30m"
+            reason = None
+            if st.startswith("Sleeping"):
+                if st != last_state or now_ts - last_write_ts > 30:
+                    reason = "before_sleep"
+            elif last_uptime >= 0 and up < last_uptime:
+                reason = "wakeup"
+            elif last_count >= 0 and dc != last_count:
+                reason = "watered"
+            elif now_ts - last_write_ts >= 1500:
+                reason = "periodic_30m"
 
-        if reason:
-            append_record(j, reason)
-            last_write_ts = now_ts
+            if reason:
+                append_record(j, reason)
+                last_write_ts = now_ts
 
-        last_uptime = up
-        last_state = st
-        last_count = dc
+            last_uptime = up
+            last_state = st
+            last_count = dc
+        proc.wait()
+        print("[logger] mosquitto_sub exited, reconnecting in 3s...", flush=True)
+        time.sleep(3)
 
 
 if __name__ == "__main__":
