@@ -25,7 +25,7 @@ mod weather;
 mod wifi;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -36,8 +36,10 @@ use esp_idf_svc::hal::adc::oneshot::config::{AdcChannelConfig, Calibration};
 use esp_idf_svc::hal::adc::oneshot::{AdcChannelDriver, AdcDriver};
 use esp_idf_svc::hal::adc::{Resolution, ADC1};
 use esp_idf_svc::hal::delay::BLOCK;
-use esp_idf_svc::hal::gpio::{Gpio25, Gpio26, Input, InputOutput, PinDriver, Pull};
+use esp_idf_svc::hal::gpio::{Gpio25, Input, PinDriver, Pull};
 use esp_idf_svc::hal::i2c::{I2cConfig, I2cDriver};
+use esp_idf_svc::hal::ledc::config::TimerConfig as LedcTimerConfig;
+use esp_idf_svc::hal::ledc::{LedcDriver, LedcTimerDriver, Resolution as LedcResolution};
 use esp_idf_svc::hal::peripherals::Peripherals;
 use esp_idf_svc::hal::prelude::*;
 use esp_idf_svc::mqtt::client::{EspMqttClient, EventPayload, MqttClientConfiguration, QoS};
@@ -58,11 +60,14 @@ const DEFAULT_SLEEP_SECS: u64 = 30 * 60;
 const NIGHT_SLEEP_SECS: u64 = 2 * 3600;
 /// 默认 MQTT 上报地址（可在网页或 /config?mqtt_url=... 动态修改并存 NVS；留空即关闭 MQTT）。
 const DEFAULT_MQTT_URL: &str = "mqtt://192.168.31.251:1883";
-/// 默认单次脉冲浇水时长（秒）、脉冲间隔散热/渗透时长（秒）、单次脉冲次数、每日最多浇水次数（均存 NVS 可在线配）。
+/// 默认单次脉冲浇水时长（秒）、脉冲间隔散热/渗透时长（秒）、单次脉冲次数、每日最多浇水次数、水泵 PWM 功率上限（%）。
 const DEFAULT_PUMP_DURATION_SECS: u64 = 5;
 const DEFAULT_PULSE_PAUSE_SECS: u64 = 10;
 const DEFAULT_PULSE_COUNT: u64 = 10;
 const DEFAULT_DAILY_LIMIT: u64 = 5;
+const DEFAULT_PUMP_POWER_PCT: u64 = 65;
+const DEFAULT_PUMP_FREQ_HZ: u64 = 20000;
+const DEFAULT_PUMP_KICK_PCT: u64 = 0;
 /// 默认自动浇水湿度阈值（百分比 10~90，可在网页或 /config?moisture_threshold=35 动态修改并存 NVS）。
 const DEFAULT_MOISTURE_THRESHOLD_PCT: u64 = 35;
 /// 默认允许自动浇水的白天时段（北京时间，左闭右开；0~0 表示按季节日照自动匹配：冬11~2月 08:00~16:00，其余3~10月 07:00~17:00；0~24 表示全天允许）。
@@ -363,6 +368,9 @@ pub struct ConfigUpdate {
     pub pulse_pause_s: Option<u64>,
     pub pulse_count: Option<u32>,
     pub daily_limit: Option<u32>,
+    pub pump_power_pct: Option<u8>,
+    pub pump_freq_hz: Option<u16>,
+    pub pump_kick_pct: Option<u8>,
     pub raw_dry: Option<u16>,
     pub raw_wet: Option<u16>,
     pub sleep_enabled: Option<bool>,
@@ -436,14 +444,20 @@ pub struct Snapshot {
     pub batt_src: String,
     /// 水泵处于手动模式（非自动浇花控制）
     pub pump_manual: bool,
-    /// 每次脉冲开泵时间（秒）、脉冲间歇散热时长（秒）、单次浇水脉冲次数、当前会话已完成脉冲数
+    /// 每次脉冲开泵时间（秒）、脉冲间歇散热时长（秒）、单次浇水脉冲次数、当前会话已完成脉冲数、PWM 功率上限（%）
     pub pump_duration_s: u64,
     pub pulse_pause_s: u64,
     pub pulse_count: u32,
     pub session_pulses_done: u32,
+    pub pump_power_pct: u8,
+    pub pump_freq_hz: u16,
+    pub pump_kick_pct: u8,
+    /// 是否因上一次欠压重启 (rst=9) 触发本轮自动开泵熔断锁
+    pub brownout_lock: bool,
     /// 最近一次开泵的电池压降统计（监控电机负载/憋压波动）
     pub pump_v_pre: Option<f32>,
     pub pump_v_min: Option<f32>,
+    pub pump_v_steady: Option<f32>,
     pub pump_v_drop_mv: Option<i32>,
     /// 休眠配置与实时倒计时
     pub sleep_enabled: bool,
@@ -547,7 +561,28 @@ impl WaterLevelSensor for IdfWater {
 }
 
 struct IdfPump {
-    pin: PinDriver<'static, Gpio26, InputOutput>,
+    pwm: LedcDriver<'static>,
+    power_pct: Arc<AtomicU8>,
+    kick_pct: Arc<AtomicU8>,
+    on: bool,
+}
+
+fn set_ledc_timer0_freq(freq_hz: u32) -> bool {
+    unsafe {
+        if esp_idf_svc::sys::ledc_set_freq(
+            esp_idf_svc::sys::ledc_mode_t_LEDC_LOW_SPEED_MODE,
+            esp_idf_svc::sys::ledc_timer_t_LEDC_TIMER_0,
+            freq_hz,
+        ) == 0
+        {
+            return true;
+        }
+        esp_idf_svc::sys::ledc_set_freq(
+            esp_idf_svc::sys::ledc_mode_t_LEDC_HIGH_SPEED_MODE,
+            esp_idf_svc::sys::ledc_timer_t_LEDC_TIMER_0,
+            freq_hz,
+        ) == 0
+    }
 }
 
 /// 18650 真实非线性放电曲线（3.25V 软关机对齐 0%，4.15V 对齐 100%）+ 充电虚高补偿。
@@ -767,13 +802,42 @@ impl BatteryTracker {
 impl Pump for IdfPump {
     fn set_on(&mut self, on: bool) {
         if on {
-            self.pin.set_high().ok();
+            if !self.on {
+                // PWM 软启动（可选 kickstart 破静摩擦/滴箭背压后回落巡航功率，既保证转起来又不压垮 5V 升压）
+                let target_pct = self.power_pct.load(Ordering::Relaxed).clamp(40, 100) as u32;
+                let kick_raw = self.kick_pct.load(Ordering::Relaxed) as u32;
+                let max_duty = self.pwm.get_max_duty();
+                const START_PCT: u32 = 25;
+                if kick_raw > target_pct && kick_raw <= 90 {
+                    // 300ms 软爬升到 kick_pct → 维持 400ms 破静阻 → 平滑回落至巡航 target_pct
+                    const KSTEPS: u32 = 6;
+                    for s in 1..=KSTEPS {
+                        let pct = START_PCT + (kick_raw.saturating_sub(START_PCT)) * s / KSTEPS;
+                        let _ = self.pwm.set_duty((max_duty * pct) / 100);
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    thread::sleep(Duration::from_millis(400));
+                    let _ = self.pwm.set_duty((max_duty * target_pct) / 100);
+                } else {
+                    const STEPS: u32 = 10;
+                    for s in 1..=STEPS {
+                        let pct = START_PCT + (target_pct.saturating_sub(START_PCT)) * s / STEPS;
+                        let duty = (max_duty * pct) / 100;
+                        let _ = self.pwm.set_duty(duty);
+                        if s < STEPS {
+                            thread::sleep(Duration::from_millis(60));
+                        }
+                    }
+                }
+                self.on = true;
+            }
         } else {
-            self.pin.set_low().ok();
+            let _ = self.pwm.set_duty(0);
+            self.on = false;
         }
     }
     fn is_on(&self) -> bool {
-        self.pin.is_set_high()
+        self.on
     }
 }
 
@@ -944,10 +1008,14 @@ fn main() -> Result<()> {
     let reason = unsafe { esp_idf_svc::sys::esp_reset_reason() };
     let wakeup = unsafe { esp_idf_svc::sys::esp_sleep_get_wakeup_cause() };
     let is_timer_wake = wakeup == esp_idf_svc::sys::esp_sleep_source_t_ESP_SLEEP_WAKEUP_TIMER;
+    let brownout_pump_lock = reason == esp_idf_svc::sys::esp_reset_reason_t_ESP_RST_BROWNOUT;
     let reason_str = format!("rst={reason:?}, wake={wakeup:?}");
     logs.push(format!(
         "[boot] watering firmware v{VERSION} ({reason_str})"
     ));
+    if brownout_pump_lock {
+        logs.push("[safety] BROWNOUT (rst=9) detected -> auto-watering LOCKED this wake to prevent reboot loop!");
+    }
 
     // OTA 回滚保护：若当前运行在 OTA 槽，标记有效
     let mut ota = esp_idf_svc::ota::EspOta::new()?;
@@ -970,6 +1038,9 @@ fn main() -> Result<()> {
         mut pulse_pause_s,
         mut pulse_count,
         mut daily_limit,
+        mut pump_power_pct,
+        mut pump_freq_hz,
+        mut pump_kick_pct,
         init_raw_dry,
         init_raw_wet,
         mut sleep_enabled,
@@ -1013,6 +1084,21 @@ fn main() -> Result<()> {
                 .flatten()
                 .unwrap_or(DEFAULT_DAILY_LIMIT)
                 .clamp(1, 10) as u32,
+            nvs.get_u64("pump_pwr")
+                .ok()
+                .flatten()
+                .unwrap_or(DEFAULT_PUMP_POWER_PCT)
+                .clamp(40, 100) as u8,
+            nvs.get_u64("pump_hz")
+                .ok()
+                .flatten()
+                .unwrap_or(DEFAULT_PUMP_FREQ_HZ)
+                .clamp(5000, 20000) as u16,
+            nvs.get_u64("pump_kick")
+                .ok()
+                .flatten()
+                .unwrap_or(DEFAULT_PUMP_KICK_PCT)
+                .min(90) as u8,
             nvs.get_u64("raw_dry")
                 .ok()
                 .flatten()
@@ -1059,7 +1145,7 @@ fn main() -> Result<()> {
         )
     };
     logs.push(format!(
-        "[cfg] pulse={pump_dur}s/{pulse_pause_s}s x{pulse_count} day_lim={daily_limit} thr={moisture_threshold_pct}% win={water_start_h:02}:00-{water_end_h:02}:00 dry={init_raw_dry} wet={init_raw_wet} sleep={sleep_enabled}({sleep_secs}s/night {night_sleep_secs}s/wake {awake_secs}s) mqtt={mqtt_url}"
+        "[cfg] pulse={pump_dur}s/{pulse_pause_s}s x{pulse_count} pwr={pump_power_pct}%/{pump_freq_hz}Hz/kick={pump_kick_pct}% day_lim={daily_limit} thr={moisture_threshold_pct}% win={water_start_h:02}:00-{water_end_h:02}:00 dry={init_raw_dry} wet={init_raw_wet} sleep={sleep_enabled}({sleep_secs}s/night {night_sleep_secs}s/wake {awake_secs}s) mqtt={mqtt_url}"
     ));
 
     let peripherals = Peripherals::take()?;
@@ -1088,8 +1174,23 @@ fn main() -> Result<()> {
             p
         },
     };
+    let pump_power_atomic = Arc::new(AtomicU8::new(pump_power_pct));
+    let pump_kick_atomic = Arc::new(AtomicU8::new(pump_kick_pct));
+    let pwm_timer = LedcTimerDriver::new(
+        peripherals.ledc.timer0,
+        &LedcTimerConfig::new()
+            .frequency((pump_freq_hz as u32).Hz().into())
+            .resolution(LedcResolution::Bits10),
+    )?;
     let mut pump = IdfPump {
-        pin: PinDriver::input_output(peripherals.pins.gpio26)?,
+        pwm: LedcDriver::new(
+            peripherals.ledc.channel0,
+            pwm_timer,
+            peripherals.pins.gpio26,
+        )?,
+        power_pct: pump_power_atomic.clone(),
+        kick_pct: pump_kick_atomic.clone(),
+        on: false,
     };
     pump.set_on(false);
     let pump_shared = Arc::new(Mutex::new(pump));
@@ -1151,6 +1252,8 @@ fn main() -> Result<()> {
         pulse_pause_s,
         pulse_count,
         daily_limit,
+        pump_power_pct,
+        brownout_lock: brownout_pump_lock,
         raw_dry: init_raw_dry,
         raw_wet: init_raw_wet,
         probe_ok: true,
@@ -1405,9 +1508,14 @@ fn main() -> Result<()> {
     let mut last_charge_state = ChargeState::Discharging;
     let mut full_since: Option<Instant> = None;
     let mut last_bat: Option<(f32, u8)> = boot_bat;
+    let mut pump_on_since: Option<Instant> = None;
     let mut pump_v_pre: Option<f32> = None;
     let mut pump_v_min: Option<f32> = None;
+    let mut pump_v_steady_sum: f32 = 0.0;
+    let mut pump_v_steady_cnt: u32 = 0;
+    let mut pump_v_steady: Option<f32> = None;
     let mut pump_v_drop_mv: Option<i32> = None;
+    let mut pump_v_trace: Vec<String> = Vec::with_capacity(24);
     let mut batt_low_lock = false;
     let mut batt_low_logged = false;
     let mut water_win_logged = false;
@@ -1471,6 +1579,7 @@ fn main() -> Result<()> {
             || pending.pulse_pause_s.is_some()
             || pending.pulse_count.is_some()
             || pending.daily_limit.is_some()
+            || pending.pump_power_pct.is_some()
             || pending.raw_dry.is_some()
             || pending.raw_wet.is_some()
             || pending.sleep_enabled.is_some()
@@ -1518,6 +1627,30 @@ fn main() -> Result<()> {
                     let _ = n.set_u64("day_lim", daily_limit as u64);
                 }
                 logs.push(format!("[cfg] daily_limit = {daily_limit}"));
+            }
+            if let Some(pwr) = pending.pump_power_pct {
+                pump_power_pct = pwr.clamp(40, 100);
+                pump_power_atomic.store(pump_power_pct, Ordering::Relaxed);
+                if let Some(ref n) = nvs {
+                    let _ = n.set_u64("pump_pwr", pump_power_pct as u64);
+                }
+                logs.push(format!("[cfg] pump_power = {pump_power_pct}%"));
+            }
+            if let Some(hz) = pending.pump_freq_hz {
+                pump_freq_hz = hz.clamp(5000, 20000);
+                let ok = set_ledc_timer0_freq(pump_freq_hz as u32);
+                if let Some(ref n) = nvs {
+                    let _ = n.set_u64("pump_hz", pump_freq_hz as u64);
+                }
+                logs.push(format!("[cfg] pump_freq = {pump_freq_hz}Hz (live={ok})"));
+            }
+            if let Some(kick) = pending.pump_kick_pct {
+                pump_kick_pct = if kick == 0 { 0 } else { kick.clamp(50, 90) };
+                pump_kick_atomic.store(pump_kick_pct, Ordering::Relaxed);
+                if let Some(ref n) = nvs {
+                    let _ = n.set_u64("pump_kick", pump_kick_pct as u64);
+                }
+                logs.push(format!("[cfg] pump_kick = {pump_kick_pct}%"));
             }
             if let Some(dry) = pending.raw_dry {
                 let wet = soil_cal.raw_wet.load(Ordering::Relaxed);
@@ -1687,8 +1820,8 @@ fn main() -> Result<()> {
             !auto_water_allowed && controller.state() == watering_core::WateringState::Idle;
         if mode == PumpMode::Auto {
             manual_start_time = None;
-            if batt_low_lock {
-                // 电池 <3.40V 禁泵保护，防止大电流抽水拉崩电池
+            if batt_low_lock || brownout_pump_lock {
+                // 电池 <3.40V 禁泵保护，或本轮由 rst=9 欠压重启触发熔断锁，禁止自动开泵防死循环
                 pump_shared.lock().unwrap().set_on(false);
             } else if auto_water_deferred {
                 // 非白天浇水时段：不触发新浇水（等天亮回温+有太阳再浇，保护冬夜薄荷根系与电池）
@@ -1743,19 +1876,32 @@ fn main() -> Result<()> {
         let pump_now_fast = pump_shared.lock().unwrap().is_on();
         let pump_edge = pump_was_on != pump_now_fast;
         if !pump_was_on && pump_now_fast {
-            // 开泵边沿：记录开泵前静置基准电压，重置本轮最低谷
+            // 开泵边沿：记录开泵前静置基准电压，重置本轮谷底与稳态统计
+            pump_on_since = Some(Instant::now());
             pump_v_pre = last_bat.map(|(v, _)| v);
             pump_v_min = None;
+            pump_v_steady_sum = 0.0;
+            pump_v_steady_cnt = 0;
+            pump_v_steady = None;
             pump_v_drop_mv = None;
+            pump_v_trace.clear();
         }
-        // 停泵瞬间：记录本轮抽水压降，并屏蔽 45 秒充电趋势判定，防止抽水后电压回弹误锁 Charging
+        // 停泵瞬间：记录本轮抽水压降与稳态电压，并屏蔽 45 秒充电趋势判定，防止抽水后电压回弹误锁 Charging
         if pump_was_on && !pump_now_fast {
+            pump_on_since = None;
+            if pump_v_steady_cnt > 0 {
+                pump_v_steady = Some(pump_v_steady_sum / pump_v_steady_cnt as f32);
+            }
             if let (Some(vp), Some(vm)) = (pump_v_pre, pump_v_min) {
                 let drop = ((vp - vm) * 1000.0).round() as i32;
                 pump_v_drop_mv = Some(drop);
                 logs.push(format!(
-                    "[pump] sag: pre={vp:.3}V min={vm:.3}V drop={drop}mV"
+                    "[pump] sag: pre={vp:.3}V min={vm:.3}V steady={} drop={drop}mV (pwr={pump_power_pct}%/{pump_freq_hz}Hz/kick={pump_kick_pct}%)",
+                    pump_v_steady.map(|v| format!("{v:.3}V")).unwrap_or_else(|| "n/a".into())
                 ));
+                if !pump_v_trace.is_empty() {
+                    logs.push(format!("[pump] trace: {vp:.2}->{}", pump_v_trace.join(",")));
+                }
             }
             batt_tracker.blank(t, 45);
         }
@@ -1769,8 +1915,8 @@ fn main() -> Result<()> {
             t / 2 != last_status / 2
         };
         if sample_due {
-            // 即使处于低电禁泵、非白天浇水窗口或手动模式，也保持实时采样土壤湿度，杜绝读数冻住
-            let live_moisture = if batt_low_lock || auto_water_deferred || mode != PumpMode::Auto {
+            // 即使处于低电禁泵、欠压熔断锁、非白天浇水窗口或手动模式，也保持实时采样土壤湿度，杜绝读数冻住
+            let live_moisture = if batt_low_lock || brownout_pump_lock || auto_water_deferred || mode != PumpMode::Auto {
                 soil_shared.lock().unwrap().read_moisture()
             } else {
                 controller.last_moisture()
@@ -1794,10 +1940,22 @@ fn main() -> Result<()> {
             let raw_bat_read = battery.read();
             if pump_now_fast {
                 if let Some((rv, _)) = raw_bat_read {
+                    if pump_v_trace.len() < 24 {
+                        pump_v_trace.push(format!("{rv:.2}"));
+                    }
                     let cur_min = pump_v_min.map(|m| m.min(rv)).unwrap_or(rv);
                     pump_v_min = Some(cur_min);
                     if let Some(vp) = pump_v_pre {
                         pump_v_drop_mv = Some(((vp - cur_min) * 1000.0).round() as i32);
+                    }
+                    // 开泵 2s 后进入稳态采样，用来区分「启动浪涌」与「正常工作/憋压/干转稳态压降」
+                    if pump_on_since
+                        .map(|s| s.elapsed() >= Duration::from_secs(2))
+                        .unwrap_or(false)
+                    {
+                        pump_v_steady_sum += rv;
+                        pump_v_steady_cnt += 1;
+                        pump_v_steady = Some(pump_v_steady_sum / pump_v_steady_cnt as f32);
                     }
                 }
             }
@@ -1913,8 +2071,13 @@ fn main() -> Result<()> {
                 s.pulse_pause_s = pulse_pause_s;
                 s.pulse_count = pulse_count;
                 s.session_pulses_done = controller.session_pulses_done();
+                s.pump_power_pct = pump_power_pct;
+                s.pump_freq_hz = pump_freq_hz;
+                s.pump_kick_pct = pump_kick_pct;
+                s.brownout_lock = brownout_pump_lock;
                 s.pump_v_pre = pump_v_pre;
                 s.pump_v_min = pump_v_min;
+                s.pump_v_steady = pump_v_steady;
                 s.pump_v_drop_mv = pump_v_drop_mv;
                 s.daily_count = controller.daily_count();
                 s.daily_limit = daily_limit;
@@ -1995,9 +2158,10 @@ fn main() -> Result<()> {
                 }
             }
 
-            // MQTT 上报频率：
-            // - 抽水中（pump_on）每 1s 高频推送（完整捕获瞬时压降与湿度爬坡）
-            // - 脉冲冷却渗透中（Soak）每 2s 推送（记录水分下渗与电压回弹）
+            // MQTT 错峰上报策略：
+            // - 抽水脉冲进行中（pump_on_now）：仅在内存逐秒采集 v_min/v_steady，暂停 Wi-Fi MQTT 发包，
+            //   避免隔膜泵满载电流与 Wi-Fi 射频 300mA 尖峰叠加顶穿 5V 升压过流保护（rst=9）！
+            // - 停泵瞬间（pump_edge）与脉冲冷却渗透中（Soak）：立即把本轮压降统计推给 MQTT，且每 2s 高频记录渗透与回弹
             // - 空闲待机保持 60s 心跳 + 状态变化即时推送（省电）
             let mqtt_sig = (
                 pump_on_now,
@@ -2009,18 +2173,13 @@ fn main() -> Result<()> {
                 probe_ok,
                 manual_now,
             );
-            let mqtt_interval_s = if pump_on_now {
-                1
-            } else if watering_active {
-                2
-            } else {
-                MQTT_HEARTBEAT_SECS
-            };
-            let mqtt_due = last_mqtt_pub
-                .map(|ts| ts.elapsed() >= Duration::from_secs(mqtt_interval_s))
-                .unwrap_or(true)
-                || last_mqtt_sig != Some(mqtt_sig)
-                || pump_edge;
+            let mqtt_interval_s = if watering_active { 2 } else { MQTT_HEARTBEAT_SECS };
+            let mqtt_due = !pump_on_now
+                && (last_mqtt_pub
+                    .map(|ts| ts.elapsed() >= Duration::from_secs(mqtt_interval_s))
+                    .unwrap_or(true)
+                    || last_mqtt_sig != Some(mqtt_sig)
+                    || pump_edge);
             if mqtt_due {
                 if let Some(client) = mqtt_client.as_mut() {
                     let json = web::render_json(&state.lock().unwrap());
