@@ -145,6 +145,18 @@ pub fn start(
             u.daily_limit = Some(v);
             changed = true;
         }
+        if let Some(v) = query_param(&uri, "pump_power").and_then(|x| x.parse::<u8>().ok()) {
+            u.pump_power_pct = Some(v);
+            changed = true;
+        }
+        if let Some(v) = query_param(&uri, "pump_freq").and_then(|x| x.parse::<u16>().ok()) {
+            u.pump_freq_hz = Some(v);
+            changed = true;
+        }
+        if let Some(v) = query_param(&uri, "pump_kick").and_then(|x| x.parse::<u8>().ok()) {
+            u.pump_kick_pct = Some(v);
+            changed = true;
+        }
         if let Some(v) = query_param(&uri, "raw_dry") {
             let val = if v == "now" {
                 Some(st.lock().unwrap().moisture_raw)
@@ -374,9 +386,14 @@ pub fn render_json(s: &Snapshot) -> String {
         "pulse_pause_s": s.pulse_pause_s,
         "pulse_count": s.pulse_count,
         "session_pulses_done": s.session_pulses_done,
+        "pump_power_pct": s.pump_power_pct,
+        "pump_freq_hz": s.pump_freq_hz,
+        "pump_kick_pct": s.pump_kick_pct,
+        "brownout_lock": s.brownout_lock,
         "pump_sag": {
             "v_pre": s.pump_v_pre,
             "v_min": s.pump_v_min,
+            "v_steady": s.pump_v_steady,
             "drop_mv": s.pump_v_drop_mv,
         },
         "daily_count": s.daily_count,
@@ -526,6 +543,9 @@ pre{{background:#000;color:#9f9;padding:8px;border-radius:8px;font-size:11px;max
   <div class="r"><span>单次浇水脉冲次数</span>
     <input id="pcnt" class="ni" type="number" min="1" max="20" value="{pcnt}" onchange="cfg('pulse_count='+this.value)">
   </div>
+  <div class="r"><span>水泵 PWM 功率上限(%,软启动)</span>
+    <input id="ppwr" class="ni" type="number" min="40" max="100" value="{ppwr}" onchange="cfg('pump_power='+this.value)">
+  </div>
   <div class="r"><span>每日最多浇水次数</span>
     <input id="dlim" class="ni" type="number" min="1" max="10" value="{dlim}" onchange="cfg('daily_limit='+this.value)">
   </div>
@@ -650,6 +670,7 @@ setInterval(()=>{{var a=document.activeElement;if(!a||a.tagName!='INPUT')if(!ses
         pdur = s.pump_duration_s,
         ppau = s.pulse_pause_s,
         pcnt = s.pulse_count,
+        ppwr = s.pump_power_pct,
         dlim = s.daily_limit,
         mthr = s.moisture_threshold_pct,
         wsh = s.water_start_h,
