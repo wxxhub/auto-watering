@@ -359,46 +359,10 @@ impl LogRing {
 }
 
 // ---------------------------------------------------------------------------
-// 远程可调运行参数（通过网页 /config 修改，主循环消费并落盘 NVS）
+// 远程可调运行参数（定义在 watering_core 中，主循环消费并落盘 NVS）
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Default)]
-pub struct ConfigUpdate {
-    pub pump_duration_s: Option<u64>,
-    pub pulse_pause_s: Option<u64>,
-    pub pulse_count: Option<u32>,
-    pub daily_limit: Option<u32>,
-    pub pump_power_pct: Option<u8>,
-    pub pump_freq_hz: Option<u16>,
-    pub pump_kick_pct: Option<u8>,
-    pub raw_dry: Option<u16>,
-    pub raw_wet: Option<u16>,
-    pub sleep_enabled: Option<bool>,
-    pub sleep_secs: Option<u64>,
-    pub awake_secs: Option<u64>,
-    pub modem_sleep: Option<bool>,
-    /// 临时保持唤醒（仅本次上电有效，方便远程调试/OTA）
-    pub hold_awake: Option<bool>,
-    /// 立即测试深睡 N 秒（不改默认配置，用来验证 UPS 充放电板是否 32s 断电）
-    pub sleep_now_secs: Option<u64>,
-    /// 远程控制 OLED 亮屏(true) / 息屏(false)
-    pub oled_wake: Option<bool>,
-    /// 远程触发浇花充电动画预览 N 秒（0~100% 演示成长）
-    pub oled_demo_secs: Option<u64>,
-    /// 启用 J10 IO34 硬件 VIN 分压充电检测（需 100k+100k 分压接 VIN）
-    pub vin_gpio: Option<bool>,
-    /// OLED 方向模式：0=正常, 1=水平镜像(默认), 2=倒180°, 3=180°+镜像
-    pub oled_mode: Option<u8>,
-    /// MQTT 上报地址（如 mqtt://192.168.31.251:1883；空字符串表示关闭上报）
-    pub mqtt_url: Option<String>,
-    /// 自动浇水土壤湿度阈值（百分比 10~90）
-    pub moisture_threshold_pct: Option<u8>,
-    /// 允许自动浇水起止小时（北京时间 0~24，左闭右开；起止相等表示全天允许）
-    pub water_start_h: Option<u8>,
-    pub water_end_h: Option<u8>,
-    /// 夜间深睡时长（秒；21:00~07:00 生效，0 表示与白天一致）
-    pub night_sleep_secs: Option<u64>,
-}
+pub use watering_core::ConfigUpdate;
 
 // ---------------------------------------------------------------------------
 // 共享状态快照（主循环写，网页/天气线程读）
@@ -1583,26 +1547,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        if pending.pump_duration_s.is_some()
-            || pending.pulse_pause_s.is_some()
-            || pending.pulse_count.is_some()
-            || pending.daily_limit.is_some()
-            || pending.pump_power_pct.is_some()
-            || pending.raw_dry.is_some()
-            || pending.raw_wet.is_some()
-            || pending.sleep_enabled.is_some()
-            || pending.sleep_secs.is_some()
-            || pending.awake_secs.is_some()
-            || pending.modem_sleep.is_some()
-            || pending.hold_awake.is_some()
-            || pending.vin_gpio.is_some()
-            || pending.oled_mode.is_some()
-            || pending.mqtt_url.is_some()
-            || pending.moisture_threshold_pct.is_some()
-            || pending.water_start_h.is_some()
-            || pending.water_end_h.is_some()
-            || pending.night_sleep_secs.is_some()
-        {
+        if !pending.is_empty() {
             let mut nvs = EspNvs::new(nvs_partition.clone(), "watering", true).ok();
             if let Some(d) = pending.pump_duration_s {
                 pump_dur = d.clamp(2, 120);
