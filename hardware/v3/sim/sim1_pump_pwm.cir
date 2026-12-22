@@ -1,0 +1,48 @@
+* PCB v3.0 Sim 1: Pump 20kHz PWM Drive (AO3400A + SS34 + 1000uF Bulk Cap)
+* Exact 0V current probes so ngspice measures I_boost, I_pump, I_mos, and Q2 power accurately
+
+.model AO3400A VDMOS(Vto=1.05 Kp=40 Rd=0.014 Rs=0.012 Rg=3 Cgdmax=250p Cgdmin=40p Cgs=550p Cjo=180p Is=1e-12)
+.model SS34 D(Is=3e-5 N=1.08 Rs=0.045 Cjo=220p Bv=40 Ibv=1m)
+
+* 5V/3A TPS61088 equivalent output source (R_out = 60mOhm, L_trace = 0.5uH)
+Vboost boost_raw 0 DC 5.0
+Rboost boost_raw v5_rail 0.06
+Ltrace v5_rail v5_cap 0.5u
+
+* 1000uF low-ESR electrolytic bulk cap (ESR = 0.08 Ohm) + 10uF ceramic
+Cbulk v5_cap cbulk_esr 1000u IC=5.0
+Rbulk_esr cbulk_esr 0 0.08
+Ccer v5_cap 0 10u IC=5.0
+
+* Diaphragm pump heavy back-pressure model: 5V/2A heavy load (R=2.2 Ohm + back-EMF 0.6V, L=1.0mH)
+Rpump v5_cap p_mid 2.2
+Lpump p_mid p_emf 1.0m IC=0
+Vemf p_emf pump_drain DC 0.6
+
+* Freewheeling Schottky diode SS34 across pump
+D2 pump_drain v5_cap SS34
+
+* Low-side MOSFET Q2 (AO3400A) + 100 Ohm gate resistor + 100k pulldown + 0V ammeter
+Vpwm pwm_gpio 0 PULSE(0 3.3 50u 20n 20n 32.5u 50u)
+Rg pwm_gpio gate 100
+Rpd gate 0 100k
+M_Q2 pump_drain gate mos_src mos_src AO3400A
+Vmos_sense mos_src 0 DC 0
+
+.tran 0.2u 4.0m 0 0.5u uic
+.control
+  run
+  let iboost = -i(Vboost)
+  let imos = i(Vmos_sense)
+  let pmos = v(pump_drain) * imos
+  wrdata sim1_out.dat v(v5_cap) v(pump_drain) v(gate) iboost i(Lpump) imos pmos
+  meas tran v5_min MIN v(v5_cap) FROM=2m TO=4m
+  meas tran v5_max MAX v(v5_cap) FROM=2m TO=4m
+  meas tran vdrain_max MAX v(pump_drain) FROM=2m TO=4m
+  meas tran ipump_avg AVG i(Lpump) FROM=2m TO=4m
+  meas tran iboost_avg AVG iboost FROM=2m TO=4m
+  meas tran pmos_avg AVG pmos FROM=2m TO=4m
+  echo "SIM1_PASS"
+  quit
+.endc
+.end

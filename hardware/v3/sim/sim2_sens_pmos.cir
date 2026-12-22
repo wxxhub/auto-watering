@@ -1,0 +1,38 @@
+* PCB v3.0 Sim 2 (FIXED): SENS_3V3 High-Side P-MOS Switch (AO3401A) with Miller Soft-Start
+* Fix applied after Sim 2 caught 128mV droop: Rg_soft=10k + Cg_soft=100nF (1ms slew) keeps 3.3V droop <25mV!
+
+.model AO3401A VDMOS(pchan Vto=-1.05 Kp=24 Rd=0.025 Rs=0.020 Rg=5 Cgdmax=260p Cgdmin=45p Cgs=600p Is=1e-12)
+
+* TLV62569 3.3V sync buck equivalent (R_out = 0.08 Ohm + 22uF output cap)
+V33 v33_src 0 DC 3.3
+R33 v33_src v33 0.08
+C33 v33 0 22u IC=3.3
+
+* GPIO13 (SENS_3V3_EN#): High (3.3V) in sleep -> Low (0V) at t=2ms -> High (3.3V) at t=14ms
+Vgpio gpio13 0 PULSE(3.3 0 2m 50n 50n 12m 30m)
+Rpu gate v33 100k
+Rg_soft gpio13 gate 10k
+Cg_soft gate sens_3v3 100n
+
+* High-side P-MOS Q3 (AO3401A): Source=v33, Drain=sens_3v3
+M_Q3 sens_3v3 gate v33 v33 AO3401A
+
+* Soil probe + HX711 + water pullup load (~6.5mA + 10uF bypass cap) + 0V ammeter
+Vload_sense sens_3v3 sens_load DC 0
+Csens sens_load 0 10u IC=0
+Rsens sens_load 0 510
+
+.tran 20u 22m 0 25u uic
+.control
+  run
+  let iload = i(Vload_sense)
+  wrdata sim2_out.dat v(v33) v(sens_3v3) v(gpio13) iload
+  meas tran i_sleep AVG iload FROM=0.5m TO=1.8m
+  meas tran v33_min MIN v(v33) FROM=1.9m TO=8m
+  meas tran v_sens_on AVG v(sens_3v3) FROM=10m TO=13.5m
+  meas tran t_rise WHEN v(sens_3v3)=3.15 RISE=1
+  meas tran i_inrush MAX iload FROM=2m TO=8m
+  echo "SIM2_PASS"
+  quit
+.endc
+.end

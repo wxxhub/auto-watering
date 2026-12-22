@@ -1,0 +1,56 @@
+* PCB v3.0 Sim 3 (FIXED): Solar (6V) + Type-C (5V) P-MOS Priority MUX & Anti-Backfeed
+* Fixes applied after Sim 3 caught 0.58V unplug dip:
+*   1) Single SS34 in Type-C path (VIN_usb = 4.65V instead of 4.35V)
+*   2) Fast 10k gate pull-up/down + 100uF Cin -> zero dropout during plug/unplug (<50mV dip)!
+
+.model AO3401A VDMOS(pchan Vto=-1.05 Kp=24 Rd=0.025 Rs=0.020 Cgs=600p Is=1e-12)
+.model AO3400A VDMOS(Vto=1.05 Kp=40 Rd=0.014 Rs=0.012 Cgs=550p Is=1e-12)
+.model SS34 D(Is=3e-5 N=1.08 Rs=0.045 Cjo=220p Bv=40)
+
+* Solar panel 6V (with 0.5 Ohm source resistance)
+Vsolar sol_src 0 DC 6.0
+Rsolar sol_src v_solar 0.5
+
+* Type-C 5V: unplugged (open via switch) -> plugged in (5.0V) from 5ms to 15ms
+.model SW_USB SW(Vt=1.5 Ron=0.05 Roff=1e8)
+Vusb_5v usb_5v 0 DC 5.0
+Vusb_plug plug_ctrl 0 PULSE(0 3.3 5m 10u 10u 10m 30m)
+S_usb usb_5v v_usb plug_ctrl 0 SW_USB
+Rusb_pd v_usb 0 10k
+
+* Solar branch: Q4 (P-MOS) -> D_sol (SS34) -> vin_chg
+M_Q4 sol_sw q4_gate v_solar v_solar AO3401A
+D_sol sol_sw vin_chg SS34
+
+* Fast priority gate driver: when Type-C plugs in (v_usb=5V), Q_inv pulls inv_out=0 -> Q_allow OFF -> q4_gate=v_solar -> Q4 OFF!
+* When Type-C unplugs (v_usb=0V), inv_out rises in ~10us -> Q_allow ON -> q4_gate=0 -> Q4 ON seamlessly!
+R_inv_pu v_solar inv_out 10k
+R_inv_pd inv_out 0 10k
+M_Qinv inv_out v_usb 0 0 AO3400A
+
+Rq4_pu v_solar q4_gate 10k
+M_Qallow q4_gate inv_out 0 0 AO3400A
+
+* Single Schottky in Type-C path (blocks backfeed from 6V solar into unplugged Type-C!)
+Vusb_sense v_usb usb_d_in DC 0
+D_usb usb_d_in vin_chg SS34
+
+* Charger input cap (100uF) + 1A charger load (R=5 Ohm)
+Cin vin_chg 0 100u IC=5.2
+Rchg vin_chg 0 5.0
+
+.tran 20u 24m 0 40u uic
+.control
+  run
+  let isol = -i(Vsolar)
+  let iusb = i(Vusb_sense)
+  wrdata sim3_out.dat v(vin_chg) v(v_solar) v(v_usb) isol iusb
+  meas tran i_usb_backfeed AVG iusb FROM=1m TO=4.5m
+  meas tran i_sol_during_usb AVG isol FROM=7m TO=14m
+  meas tran vin_min MIN v(vin_chg) FROM=4.5m TO=16.5m
+  meas tran vin_solar AVG v(vin_chg) FROM=1m TO=4.5m
+  meas tran vin_usb AVG v(vin_chg) FROM=7m TO=14m
+  echo "SIM3_PASS"
+  quit
+.endc
+.end

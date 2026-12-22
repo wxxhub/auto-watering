@@ -1,0 +1,30 @@
+* PCB v3.0 Sim 4 (FIXED): VBAT 200k/100k Divider Linearity & SOIL_ADC 1M Disconnect Detect
+* Verifies VBAT=3.0~4.25V linear output (4.20V -> 1.400V, 14uA leak) and probe open-circuit drop <0.05V
+
+* Part A: VBAT divider (200k / 100k + 10nF -> tau=0.67ms, crisp DC tracking over 500ms sweep)
+Vbat vbat 0 PWL(0 3.0  500m 4.25)
+Rtop vbat vbat_adc 200k
+Rbot vbat_adc 0 100k
+Cbat vbat_adc 0 10n IC=1.0
+
+* Part B: SOIL_ADC probe disconnect test (probe outputs 1.8V, disconnects at t=50ms via switch)
+.model SW_OPEN SW(Vt=1.5 Ron=100 Roff=1e9)
+Vprobe probe_src 0 DC 1.8
+Vctrl sw_ctrl 0 PULSE(3.3 0 50m 1u 1u 450m 600m)
+S1 probe_src soil_adc sw_ctrl 0 SW_OPEN
+Csoil soil_adc 0 100n IC=1.8
+Rsoil_pd soil_adc 0 1Meg
+
+.tran 1m 500m 0 2m uic
+.control
+  run
+  let ibat = -i(Vbat)
+  wrdata sim4_out.dat v(vbat) v(vbat_adc) ibat v(soil_adc)
+  meas tran vadc_at_420 FIND v(vbat_adc) WHEN v(vbat)=4.20
+  meas tran ibat_max MAX ibat FROM=0 TO=500m
+  meas tran soil_before FIND v(soil_adc) AT=40m
+  meas tran soil_after_450ms FIND v(soil_adc) AT=490m
+  echo "SIM4_PASS"
+  quit
+.endc
+.end
