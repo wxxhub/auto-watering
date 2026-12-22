@@ -61,13 +61,13 @@ const NIGHT_SLEEP_SECS: u64 = 2 * 3600;
 /// 默认 MQTT 上报地址（可在网页或 /config?mqtt_url=... 动态修改并存 NVS；留空即关闭 MQTT）。
 const DEFAULT_MQTT_URL: &str = "mqtt://192.168.31.251:1883";
 /// 默认单次脉冲浇水时长（秒）、脉冲间隔散热/渗透时长（秒）、单次脉冲次数、每日最多浇水次数、水泵 PWM 功率上限（%）。
-const DEFAULT_PUMP_DURATION_SECS: u64 = 5;
-const DEFAULT_PULSE_PAUSE_SECS: u64 = 10;
-const DEFAULT_PULSE_COUNT: u64 = 10;
-const DEFAULT_DAILY_LIMIT: u64 = 5;
+const DEFAULT_PUMP_DURATION_SECS: u64 = 15;
+const DEFAULT_PULSE_PAUSE_SECS: u64 = 20;
+const DEFAULT_PULSE_COUNT: u64 = 20;
+const DEFAULT_DAILY_LIMIT: u64 = 10;
 const DEFAULT_PUMP_POWER_PCT: u64 = 65;
 const DEFAULT_PUMP_FREQ_HZ: u64 = 20000;
-const DEFAULT_PUMP_KICK_PCT: u64 = 0;
+const DEFAULT_PUMP_KICK_PCT: u64 = 70;
 /// 默认自动浇水湿度阈值（百分比 10~90，可在网页或 /config?moisture_threshold=35 动态修改并存 NVS）。
 const DEFAULT_MOISTURE_THRESHOLD_PCT: u64 = 35;
 /// 默认允许自动浇水的白天时段（北京时间，左闭右开；0~0 表示按季节日照自动匹配：冬11~2月 08:00~16:00，其余3~10月 07:00~17:00；0~24 表示全天允许）。
@@ -1084,7 +1084,7 @@ fn main() -> Result<()> {
                 .ok()
                 .flatten()
                 .unwrap_or(DEFAULT_PULSE_COUNT)
-                .clamp(1, 20) as u32,
+                .clamp(1, 30) as u32,
             nvs.get_u64("day_lim")
                 .ok()
                 .flatten()
@@ -1621,7 +1621,7 @@ fn main() -> Result<()> {
                 logs.push(format!("[cfg] pulse_pause = {pulse_pause_s}s"));
             }
             if let Some(c) = pending.pulse_count {
-                pulse_count = c.clamp(1, 20);
+                pulse_count = c.clamp(1, 30);
                 controller.config_mut().max_pulses_per_session = pulse_count;
                 if let Some(ref n) = nvs {
                     let _ = n.set_u64("pulse_cnt", pulse_count as u64);
