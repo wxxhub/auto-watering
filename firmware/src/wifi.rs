@@ -5,6 +5,12 @@ use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::modem::Modem;
 use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
+use std::time::Duration;
+
+/// 单次 WiFi 连接硬超时（秒）：连不上立刻放弃重试，绝不长时间开射频空烧电池。
+const CONNECT_ATTEMPT_TIMEOUT_SECS: u64 = 8;
+/// 静态 IP 就绪等待硬超时（秒）。
+const NETIF_UP_TIMEOUT_SECS: u64 = 3;
 
 /// 连接到家庭 WiFi（2.4G）。返回的句柄必须一直持有，否则 WiFi 会停止。
 /// `nvs`：默认 NVS 分区实例，由调用方（main）take 后传入，
@@ -37,28 +43,65 @@ pub fn connect(
     }))?;
 
     wifi.start()?;
+    // 连接前即配置静态 IP，彻底跳过 DHCP 协商等待与旧 IP 冲突，连上即秒通。
+    unsafe { set_static_ip(wifi.wifi().sta_netif())? };
+
     let mut last_err = None;
     for attempt in 1..=2 {
-        match wifi.connect().and_then(|_| wifi.wait_netif_up()) {
+        let res = wifi
+            .wifi_mut()
+            .connect()
+            .and_then(|_| {
+                wifi.wifi_wait_while(
+                    || wifi.wifi().is_connected().map(|s| !s),
+                    Some(Duration::from_secs(CONNECT_ATTEMPT_TIMEOUT_SECS)),
+                )
+            })
+            .and_then(|_| {
+                wifi.ip_wait_while(
+                    || wifi.wifi().is_up().map(|s| !s),
+                    Some(Duration::from_secs(NETIF_UP_TIMEOUT_SECS)),
+                )
+            });
+        match res {
             Ok(()) => {
                 last_err = None;
                 break;
             }
             Err(e) => {
-                println!("[wifi] connect attempt {attempt}/2 failed: {e:?}");
+                println!(
+                    "[wifi] connect attempt {attempt}/2 failed ({CONNECT_ATTEMPT_TIMEOUT_SECS}s cap): {e:?}"
+                );
                 last_err = Some(e);
+                // 使用非阻塞 disconnect，避免 BlockingWifi::disconnect(None) 在弱网下无限卡死
+                let _ = wifi.wifi_mut().disconnect();
                 if attempt < 2 {
-                    let _ = wifi.disconnect();
-                    std::thread::sleep(std::time::Duration::from_millis(800));
+                    std::thread::sleep(Duration::from_millis(500));
                 }
             }
         }
     }
     if let Some(e) = last_err {
+        // 两次均失败：立即关闭 WiFi 射频，防止后台继续扫描空耗电池
+        let _ = wifi.wifi_mut().stop();
         return Err(e.into());
     }
-    unsafe { set_static_ip(wifi.wifi().sta_netif())? };
     Ok(wifi)
+}
+
+/// 带硬超时的断线重连（供常驻模式主循环调用）。
+pub fn reconnect_bounded(wifi: &mut BlockingWifi<EspWifi<'static>>, timeout_secs: u64) -> Result<()> {
+    let _ = wifi.wifi_mut().disconnect();
+    wifi.wifi_mut().connect()?;
+    wifi.wifi_wait_while(
+        || wifi.wifi().is_connected().map(|s| !s),
+        Some(Duration::from_secs(timeout_secs)),
+    )?;
+    wifi.ip_wait_while(
+        || wifi.wifi().is_up().map(|s| !s),
+        Some(Duration::from_secs(NETIF_UP_TIMEOUT_SECS)),
+    )?;
+    Ok(())
 }
 
 /// 配置静态 IP。原因：DHCP 分到的 192.168.31.152 与局域网另一台设备冲突
