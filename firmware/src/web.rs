@@ -542,7 +542,7 @@ pre{{background:#000;color:#9f9;padding:8px;border-radius:8px;font-size:11px;max
     <input id="ppau" class="ni" type="number" min="3" max="300" value="{ppau}" onchange="cfg('pulse_pause='+this.value)">
   </div>
   <div class="r"><span>单次浇水脉冲次数</span>
-    <input id="pcnt" class="ni" type="number" min="1" max="20" value="{pcnt}" onchange="cfg('pulse_count='+this.value)">
+    <input id="pcnt" class="ni" type="number" min="1" max="30" value="{pcnt}" onchange="cfg('pulse_count='+this.value)">
   </div>
   <div class="r"><span>水泵 PWM 功率上限(%,软启动)</span>
     <input id="ppwr" class="ni" type="number" min="40" max="100" value="{ppwr}" onchange="cfg('pump_power='+this.value)">
