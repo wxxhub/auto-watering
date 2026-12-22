@@ -149,6 +149,7 @@ pub struct Controller<C, S, W, P, N> {
     config: WateringConfig,
 
     state: WateringState,
+    manual_session: bool,
     watering_started_at: Option<Duration>,
     soak_started_at: Option<Duration>,
     session_pulses_done: u32,
@@ -204,6 +205,7 @@ where
             storage,
             config,
             state: WateringState::Idle,
+            manual_session: false,
             watering_started_at: None,
             soak_started_at: None,
             session_pulses_done: 0,
@@ -275,9 +277,48 @@ where
         // 满足全部条件：开启新一次浇水会话（首个脉冲）
         self.pump.set_on(true);
         self.state = WateringState::Watering;
+        self.manual_session = false;
         self.watering_started_at = Some(now);
         self.session_pulses_done = 0;
         Action::PumpOn
+    }
+
+    /// 手动触发一次完整的脉冲调度浇水会话：
+    /// - 复用与自动浇水完全一致的「抽水 → 冷却静置(Soak) → 下一脉冲」调度状态机与低水位保护；
+    /// - 跳过仅针对自动模式的门槛（湿度阈值、最小间隔、每日上限），便于现场测试；
+    /// - 不消耗每日自动浇水配额，也不因土壤已偏湿而在 Soak 中提前截断（仅低水位或手动中止时提前停）。
+    pub fn start_manual_session(&mut self) -> Action {
+        if self.state != WateringState::Idle {
+            return Action::None;
+        }
+        let now = self.clock.now();
+        let level = self.water_level.read_level();
+        self.last_level = level;
+        if self.config.low_water_protection && level == WaterLevel::Low {
+            return Action::None;
+        }
+        self.pump.set_on(true);
+        self.state = WateringState::Watering;
+        self.manual_session = true;
+        self.watering_started_at = Some(now);
+        self.soak_started_at = None;
+        self.session_pulses_done = 0;
+        Action::PumpOn
+    }
+
+    /// 立即中止当前任何浇水/渗透会话并关泵回 Idle。
+    pub fn cancel_session(&mut self) -> Action {
+        let was_on = self.pump.is_on();
+        self.pump.set_on(false);
+        self.state = WateringState::Idle;
+        self.manual_session = false;
+        self.watering_started_at = None;
+        self.soak_started_at = None;
+        if was_on {
+            Action::PumpOff
+        } else {
+            Action::None
+        }
     }
 
     fn stop_target(&self) -> f32 {
@@ -307,13 +348,17 @@ where
             let max_pulses = self.config.max_pulses_per_session.max(1);
             let pulses_done = self.session_pulses_done >= max_pulses;
 
-            // 低水位或已跑完本次会话全部脉冲 → 整次浇水会话完成，daily_count + 1
+            // 低水位或已跑完本次会话全部脉冲 → 整次浇水会话完成（自动模式计入 daily_count）
             if low || pulses_done {
+                let was_manual = self.manual_session;
                 self.state = WateringState::Idle;
+                self.manual_session = false;
                 self.soak_started_at = None;
-                self.daily_count += 1;
-                self.last_water_time = Some(now);
-                self.persist();
+                if !was_manual {
+                    self.daily_count += 1;
+                    self.last_water_time = Some(now);
+                    self.persist();
+                }
             } else {
                 // 还有剩余脉冲：进入停泵静置/散热渗透期（Soak），断电无干扰状态下复测真实湿度
                 self.state = WateringState::Soak;
@@ -341,16 +386,20 @@ where
         // 停泵后至少静置 2s（若 soak_duration 更短则取之），等电源回弹与探头滤波电容稳定后再判湿度
         let settle_guard = Duration::from_secs(2).min(self.config.soak_duration);
         let settled = elapsed >= settle_guard;
-        let reached = settled && moisture >= self.stop_target();
+        let reached = !self.manual_session && settled && moisture >= self.stop_target();
         let low = self.config.low_water_protection && level == WaterLevel::Low;
         let max_pulses = self.config.max_pulses_per_session.max(1);
         let pulses_done = self.session_pulses_done >= max_pulses;
         if reached || low || pulses_done {
+            let was_manual = self.manual_session;
             self.state = WateringState::Idle;
+            self.manual_session = false;
             self.soak_started_at = None;
-            self.daily_count += 1;
-            self.last_water_time = Some(now);
-            self.persist();
+            if !was_manual {
+                self.daily_count += 1;
+                self.last_water_time = Some(now);
+                self.persist();
+            }
             return Action::None;
         }
 
@@ -958,6 +1007,67 @@ mod tests {
         // 开机应为 Idle、泵关（不补浇）
         assert_eq!(c2.state(), WateringState::Idle);
         assert!(!c2.pump_is_on());
+    }
+
+    #[test]
+    fn manual_session_runs_full_pulse_schedule_even_when_wet() {
+        let clk = FakeClock::new();
+        // 即使湿度始终 0.80（高于阈值+滞回），手动调度会话也应跑满全部脉冲且不消耗 daily_count
+        let moist = SeqMoisture::new(vec![0.80]);
+        let lvl = ManualWaterLevel::new(WaterLevel::Normal);
+        let (pump, events) = RecordingPump::new();
+        let stor = MemStorage::new(PersistedState::default());
+        let mut config = cfg();
+        config.max_single_water_time = Duration::from_secs(10);
+        config.soak_duration = Duration::from_secs(5);
+        config.max_pulses_per_session = 3;
+        let mut c = Controller::new(clk, moist, lvl, pump, stor, config);
+
+        assert_eq!(c.start_manual_session(), Action::PumpOn);
+        assert_eq!(c.state(), WateringState::Watering);
+
+        // Pulse 1: 10s -> Soak
+        c.clock().advance(Duration::from_secs(10));
+        assert_eq!(c.update(), Action::PumpOff);
+        assert_eq!(c.state(), WateringState::Soak);
+        assert_eq!(c.session_pulses_done(), 1);
+
+        // Soak 5s -> Pulse 2（湿度 0.80 也不提前终止手动测试）
+        c.clock().advance(Duration::from_secs(5));
+        assert_eq!(c.update(), Action::PumpOn);
+        assert_eq!(c.state(), WateringState::Watering);
+
+        // Pulse 2: 10s -> Soak -> 5s -> Pulse 3 -> 10s -> Idle
+        c.clock().advance(Duration::from_secs(10));
+        assert_eq!(c.update(), Action::PumpOff);
+        c.clock().advance(Duration::from_secs(5));
+        assert_eq!(c.update(), Action::PumpOn);
+        c.clock().advance(Duration::from_secs(10));
+        assert_eq!(c.update(), Action::PumpOff);
+
+        assert_eq!(c.state(), WateringState::Idle);
+        assert_eq!(c.session_pulses_done(), 3);
+        assert_eq!(c.daily_count(), 0); // 不扣每日自动次数
+        assert_eq!(*events.borrow(), 6); // 3 次开 + 3 次关
+    }
+
+    #[test]
+    fn cancel_session_stops_watering_or_soak_immediately() {
+        let clk = FakeClock::new();
+        let moist = SeqMoisture::new(vec![0.10]);
+        let lvl = ManualWaterLevel::new(WaterLevel::Normal);
+        let (pump, _) = RecordingPump::new();
+        let stor = MemStorage::new(PersistedState::default());
+        let mut config = cfg();
+        config.max_pulses_per_session = 5;
+        let mut c = Controller::new(clk, moist, lvl, pump, stor, config);
+
+        assert_eq!(c.start_manual_session(), Action::PumpOn);
+        assert!(c.pump_is_on());
+        assert_eq!(c.cancel_session(), Action::PumpOff);
+        assert!(!c.pump_is_on());
+        assert_eq!(c.state(), WateringState::Idle);
+        assert_eq!(c.daily_count(), 0);
     }
 }
 
