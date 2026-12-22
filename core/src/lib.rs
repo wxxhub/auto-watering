@@ -93,21 +93,27 @@ pub struct WateringConfig {
     pub day_duration: Duration,
     /// 是否启用低水位保护。
     pub low_water_protection: bool,
-    /// 单轮浇水超时停泵后的渗透等待时长：等水分下渗后复测湿度，
-    /// 仍低于阈值则再浇一轮（少量多次，薄荷怕涝防积水）。
+    /// 单轮脉冲浇水超时停泵后的间歇散热/渗透等待时长：等电机冷却与水分下渗后复测湿度，
+    /// 未达标且未满本轮脉冲上限则继续下一脉冲。
     pub soak_duration: Duration,
+    /// 单次浇水会话最多执行的脉冲次数（默认 10 次；整个会话结束后 daily_count 才 +1）。
+    pub max_pulses_per_session: u32,
+    /// 停泵湿度回差（0.0~0.5，默认 0.10 即 +10%）：开泵看 `< moisture_threshold`，
+    /// 中途提前停泵需达到 `>= moisture_threshold + stop_hysteresis`，防止 ADC 轻微抖动 1 秒误停。
+    pub stop_hysteresis: f32,
 }
 
 impl Default for WateringConfig {
     fn default() -> Self {
         Self {
-            // 薄荷喜湿怕涝：阈值从 0.30 提到 0.50，宁少次多轮也不淹根
-            moisture_threshold: 0.50,
+            moisture_threshold: 0.35,
             min_watering_interval: Duration::from_secs(60 * 60), // 1h
-            max_single_water_time: Duration::from_secs(30),       // 30s
-            soak_duration: Duration::from_secs(3 * 60),           // 3min
+            max_single_water_time: Duration::from_secs(5),       // 5s 脉冲
+            soak_duration: Duration::from_secs(10),              // 10s 冷却渗透
+            max_pulses_per_session: 10,                          // 单次最多 10 脉冲
+            stop_hysteresis: 0.10,                               // +10% 停泵回差
             daily_watering_limit: 5,
-            day_duration: Duration::from_secs(24 * 60 * 60),      // 24h
+            day_duration: Duration::from_secs(24 * 60 * 60),     // 24h
             low_water_protection: true,
         }
     }
@@ -145,6 +151,7 @@ pub struct Controller<C, S, W, P, N> {
     state: WateringState,
     watering_started_at: Option<Duration>,
     soak_started_at: Option<Duration>,
+    session_pulses_done: u32,
     daily_count: u32,
     current_day_start: Duration,
     last_water_time: Option<Duration>,
@@ -199,6 +206,7 @@ where
             state: WateringState::Idle,
             watering_started_at: None,
             soak_started_at: None,
+            session_pulses_done: 0,
             daily_count,
             current_day_start,
             last_water_time: persisted.last_water_time,
@@ -264,72 +272,89 @@ where
             return Action::None;
         }
 
-        // 满足全部条件：开泵
+        // 满足全部条件：开启新一次浇水会话（首个脉冲）
         self.pump.set_on(true);
         self.state = WateringState::Watering;
         self.watering_started_at = Some(now);
+        self.session_pulses_done = 0;
         Action::PumpOn
+    }
+
+    fn stop_target(&self) -> f32 {
+        (self.config.moisture_threshold + self.config.stop_hysteresis.max(0.0)).min(1.0)
     }
 
     fn try_stop_watering(
         &mut self,
         now: Duration,
-        moisture: f32,
+        _moisture: f32,
         level: WaterLevel,
     ) -> Action {
-        let reached = moisture >= self.config.moisture_threshold; // 湿度达标
+        // 抽水期间水泵电机拉流（实测压降 ~200mV）与共地纹波会导致电容土壤探头读数虚假飙升 +25%，
+        // 因此抽水脉冲中严禁依据湿度提前停泵：只看「水位低」或「跑满本轮脉冲时长」停泵，
+        // 真实湿度达标判断统一推迟到停泵断电后的 Soak 静置期执行！
         let low = self.config.low_water_protection && level == WaterLevel::Low; // 水位低：立刻停
-        let over_time = self // 超过单轮最长浇水时间
+        let over_time = self // 达到单次脉冲时长
             .watering_started_at
             .and_then(|s| now.checked_sub(s))
             .map(|d| d >= self.config.max_single_water_time)
             .unwrap_or(false);
 
-        if reached || low || over_time {
+        if low || over_time {
             self.pump.set_on(false);
             self.watering_started_at = None;
-            self.daily_count += 1;
-            self.last_water_time = Some(now);
-            // 达标或低水位：本次浇水会话结束；单纯超时：进入渗透等待，复测后再决定
-            if reached || low {
+            self.session_pulses_done += 1;
+            let max_pulses = self.config.max_pulses_per_session.max(1);
+            let pulses_done = self.session_pulses_done >= max_pulses;
+
+            // 低水位或已跑完本次会话全部脉冲 → 整次浇水会话完成，daily_count + 1
+            if low || pulses_done {
                 self.state = WateringState::Idle;
                 self.soak_started_at = None;
+                self.daily_count += 1;
+                self.last_water_time = Some(now);
+                self.persist();
             } else {
+                // 还有剩余脉冲：进入停泵静置/散热渗透期（Soak），断电无干扰状态下复测真实湿度
                 self.state = WateringState::Soak;
                 self.soak_started_at = Some(now);
             }
-            self.persist();
             Action::PumpOff
         } else {
             Action::None
         }
     }
 
-    /// 渗透等待（Soak）中的处理：泵已停，等水分下渗后复测湿度。
-    /// - 渗透后达标 / 水位变低 / 达到每日上限 → 会话结束回 Idle；
-    /// - 等待期满且仍低于阈值 → 再浇一轮（同会话续浇，不受 min_watering_interval 约束）。
+    /// 脉冲间歇等待（Soak）中的处理：泵已停，等电源/探头静置（≥2s）且水分下渗后复测真实湿度。
+    /// - 静置后已达标 / 水位变低 / 已满脉冲上限 → 本次会话结束回 Idle（daily_count + 1）；
+    /// - 间歇期满且仍未达标 → 开启下一个脉冲（同会话续浇，不受 min_watering_interval 约束）。
     fn try_soak_step(
         &mut self,
         now: Duration,
         moisture: f32,
         level: WaterLevel,
     ) -> Action {
-        let reached = moisture >= self.config.moisture_threshold;
+        let elapsed = self
+            .soak_started_at
+            .and_then(|s| now.checked_sub(s))
+            .unwrap_or(Duration::ZERO);
+        // 停泵后至少静置 2s（若 soak_duration 更短则取之），等电源回弹与探头滤波电容稳定后再判湿度
+        let settle_guard = Duration::from_secs(2).min(self.config.soak_duration);
+        let settled = elapsed >= settle_guard;
+        let reached = settled && moisture >= self.stop_target();
         let low = self.config.low_water_protection && level == WaterLevel::Low;
-        let limit = self.daily_count >= self.config.daily_watering_limit;
-        if reached || low || limit {
+        let max_pulses = self.config.max_pulses_per_session.max(1);
+        let pulses_done = self.session_pulses_done >= max_pulses;
+        if reached || low || pulses_done {
             self.state = WateringState::Idle;
             self.soak_started_at = None;
+            self.daily_count += 1;
+            self.last_water_time = Some(now);
+            self.persist();
             return Action::None;
         }
 
-        let soaked = self
-            .soak_started_at
-            .and_then(|s| now.checked_sub(s))
-            .map(|d| d >= self.config.soak_duration)
-            .unwrap_or(false);
-        if soaked {
-            // 仍干：少量多次，再浇一轮
+        if elapsed >= self.config.soak_duration {
             self.pump.set_on(true);
             self.state = WateringState::Watering;
             self.watering_started_at = Some(now);
@@ -356,6 +381,10 @@ where
 
     pub fn daily_count(&self) -> u32 {
         self.daily_count
+    }
+
+    pub fn session_pulses_done(&self) -> u32 {
+        self.session_pulses_done
     }
 
     pub fn last_water_time(&self) -> Option<Duration> {
@@ -557,6 +586,8 @@ mod tests {
             min_watering_interval: Duration::from_secs(60),
             max_single_water_time: Duration::from_secs(10),
             soak_duration: Duration::from_secs(60),
+            max_pulses_per_session: 1,
+            stop_hysteresis: 0.0,
             daily_watering_limit: 3,
             day_duration: Duration::from_secs(3600),
             low_water_protection: true,
@@ -581,22 +612,49 @@ mod tests {
     }
 
     #[test]
-    fn starts_watering_when_dry_and_stops_when_wet() {
+    fn starts_watering_when_dry_and_ignores_motor_emi_until_soak() {
+        let cfg = WateringConfig {
+            moisture_threshold: 0.35,
+            stop_hysteresis: 0.10, // 停泵线 0.45
+            max_single_water_time: Duration::from_secs(5),
+            soak_duration: Duration::from_secs(10),
+            max_pulses_per_session: 5,
+            ..cfg()
+        };
         let clk = FakeClock::new();
-        let moist = SeqMoisture::new(vec![0.1, 0.5]); // dry -> wet
+        // 0.34 开泵 → 开泵中 1s 出现电机干扰假飙 0.60（必须忽略！）→ 5s 脉冲结束进 Soak
+        // → Soak 第 1s 未静置(0.60 忽略) → Soak 第 3s 静置后真实读数 0.48 >= 0.45 → 结束会话
+        let moist = SeqMoisture::new(vec![0.34, 0.60, 0.60, 0.60, 0.48]);
         let lvl = ManualWaterLevel::new(WaterLevel::Normal);
         let (pump, _toggles) = RecordingPump::new();
         let stor = MemStorage::new(PersistedState::default());
-        let mut c = Controller::new(clk, moist, lvl, pump, stor, cfg());
+        let mut c = Controller::new(clk, moist, lvl, pump, stor, cfg);
 
-        // 第一次：干，开泵
+        // 干 → 开泵
         assert_eq!(c.update(), Action::PumpOn);
         assert!(c.pump_is_on());
         assert_eq!(c.state(), WateringState::Watering);
 
-        // 第二次：湿，关泵
+        // 1s 时电机干扰假读数 0.60 → 严禁提前停泵！
+        c.clock().advance(Duration::from_secs(1));
+        assert_eq!(c.update(), Action::None);
+        assert!(c.pump_is_on());
+
+        // 跑满 5s → 停泵进 Soak
+        c.clock().advance(Duration::from_secs(4));
         assert_eq!(c.update(), Action::PumpOff);
         assert!(!c.pump_is_on());
+        assert_eq!(c.state(), WateringState::Soak);
+        assert_eq!(c.daily_count(), 0);
+
+        // Soak 1s（未满 2s 静置期）即使读到 0.60 也不提前结案
+        c.clock().advance(Duration::from_secs(1));
+        assert_eq!(c.update(), Action::None);
+        assert_eq!(c.state(), WateringState::Soak);
+
+        // Soak 3s（已静置 ≥ 2s）真实湿度 0.48 >= 0.45 → 达标结束会话，daily_count = 1
+        c.clock().advance(Duration::from_secs(2));
+        assert_eq!(c.update(), Action::None);
         assert_eq!(c.state(), WateringState::Idle);
         assert_eq!(c.daily_count(), 1);
     }
@@ -620,13 +678,14 @@ mod tests {
 
     // ---- 分段浇水（渗透等待 Soak）----
 
-    /// 分段浇水全流程：第一轮超时停泵 → 渗透等待 → 仍干则再浇一轮
-    /// → 第二轮湿度达标停泵结束会话。续浇不受 min_watering_interval 约束。
+    /// 分段脉冲浇水全流程：单次会话包含多轮脉冲（开泵 → 间歇散热 Soak → 续下一脉冲）
+    /// → 中途湿度达标停泵结束会话，整次会话只计 daily_count += 1。
     #[test]
     fn segmented_watering_resumes_after_soak() {
         let cfg = WateringConfig {
             min_watering_interval: Duration::from_secs(3600), // 1h，远大于 soak
             soak_duration: Duration::from_secs(60),
+            max_pulses_per_session: 5,
             ..cfg()
         };
         let clk = FakeClock::new();
@@ -637,86 +696,115 @@ mod tests {
         let stor = MemStorage::new(PersistedState::default());
         let mut c = Controller::new(clk, moist, lvl, pump, stor, cfg);
 
-        // 第一轮：干 → 开泵
+        // 第 1 脉冲：干 → 开泵
         assert_eq!(c.update(), Action::PumpOn);
         assert_eq!(c.state(), WateringState::Watering);
 
-        // 超过单轮最长 10s → 停泵，进入渗透等待（仍干，未达标）
+        // 达到单脉冲时长 10s → 停泵，进入间歇散热等待（会话未结束，daily_count 仍为 0）
         c.clock().advance(Duration::from_secs(11));
         assert_eq!(c.update(), Action::PumpOff);
         assert_eq!(c.state(), WateringState::Soak);
         assert!(!c.pump_is_on());
-        assert_eq!(c.daily_count(), 1);
+        assert_eq!(c.session_pulses_done(), 1);
+        assert_eq!(c.daily_count(), 0);
 
-        // 渗透中（才过 59s < 60s）：不动
+        // 间歇中（才过 59s < 60s）：不动
         c.clock().advance(Duration::from_secs(59));
         assert_eq!(c.update(), Action::None);
         assert_eq!(c.state(), WateringState::Soak);
 
-        // 渗透期满（再过 2s，共 61s）且仍干 → 再浇一轮
-        // （距上次停泵仅 61s，远小于 min_watering_interval=3600s，续浇不被间隔挡住）
+        // 间歇期满（再过 2s，共 61s）且仍干 → 第 2 脉冲（同会话内不受 min_watering_interval 约束）
         c.clock().advance(Duration::from_secs(2));
         assert_eq!(c.update(), Action::PumpOn);
         assert_eq!(c.state(), WateringState::Watering);
 
-        // 第二轮湿度达标 → 停泵，会话结束回 Idle，计数为 2
+        // 第 2 脉冲跑满 10s → 停泵进 Soak
+        c.clock().advance(Duration::from_secs(11));
         assert_eq!(c.update(), Action::PumpOff);
+        assert_eq!(c.state(), WateringState::Soak);
+        assert_eq!(c.session_pulses_done(), 2);
+
+        // Soak 静置 3s 后真实湿度 0.55 达标 → 会话结束回 Idle，计为每日第 1 次浇水
+        c.clock().advance(Duration::from_secs(3));
+        assert_eq!(c.update(), Action::None);
         assert_eq!(c.state(), WateringState::Idle);
-        assert_eq!(c.daily_count(), 2);
+        assert_eq!(c.session_pulses_done(), 2);
+        assert_eq!(c.daily_count(), 1);
     }
 
-    /// 渗透等待期间湿度回升达标 → 会话结束，不再续浇。
+    /// 间歇等待期间静置后湿度回升达标 → 提前结束本次会话并计为 1 次。
     #[test]
     fn soak_reaches_threshold_ends_session() {
+        let cfg = WateringConfig {
+            max_pulses_per_session: 5,
+            ..cfg()
+        };
         let clk = FakeClock::new();
         let moist = SeqMoisture::new(vec![0.1, 0.1, 0.6]);
         let lvl = ManualWaterLevel::new(WaterLevel::Normal);
         let (pump, _) = RecordingPump::new();
         let stor = MemStorage::new(PersistedState::default());
-        let mut c = Controller::new(clk, moist, lvl, pump, stor, cfg());
+        let mut c = Controller::new(clk, moist, lvl, pump, stor, cfg);
 
         assert_eq!(c.update(), Action::PumpOn);
         c.clock().advance(Duration::from_secs(11));
-        assert_eq!(c.update(), Action::PumpOff); // 超时 → Soak
+        assert_eq!(c.update(), Action::PumpOff); // 第 1 脉冲结束 → Soak
         assert_eq!(c.state(), WateringState::Soak);
+        assert_eq!(c.daily_count(), 0);
 
-        // 渗透后湿度 0.6 达标 → 直接结束会话
+        // 停泵静置 ≥2s 后湿度 0.6 达标 → 直接结束会话，计为 1 次
+        c.clock().advance(Duration::from_secs(3));
         assert_eq!(c.update(), Action::None);
         assert_eq!(c.state(), WateringState::Idle);
-        assert_eq!(c.daily_count(), 1); // 只浇了一轮
+        assert_eq!(c.daily_count(), 1);
     }
 
-    /// 分段浇水的轮次受每日上限约束：达到上限后渗透期满也不再开泵。
+    /// 单次会话脉冲次数上限 + 回差防 ADC 抖动误停测试（5s × 10 次脉冲 + 10% 回差）。
     #[test]
     fn segmented_watering_stops_at_daily_limit() {
         let cfg = WateringConfig {
+            moisture_threshold: 0.35,
+            stop_hysteresis: 0.10, // 需 >= 0.45 才提前停
+            max_single_water_time: Duration::from_secs(5),
+            soak_duration: Duration::from_secs(10),
+            max_pulses_per_session: 3,
             daily_watering_limit: 2,
+            min_watering_interval: Duration::from_secs(60),
             ..cfg()
         };
         let clk = FakeClock::new();
-        // 始终干，永远不会因湿度达标而停
-        let moist = SeqMoisture::new(vec![0.1; 8]);
+        // 0.34 开泵后，抖动到 0.36 (< 0.45) 不应提前停泵！必须跑满 3 个脉冲才结束第 1 次会话
+        let moist = SeqMoisture::new(vec![0.34, 0.36, 0.36, 0.36, 0.36, 0.36, 0.36, 0.36, 0.36]);
         let lvl = ManualWaterLevel::new(WaterLevel::Normal);
         let (pump, _) = RecordingPump::new();
         let stor = MemStorage::new(PersistedState::default());
         let mut c = Controller::new(clk, moist, lvl, pump, stor, cfg);
 
-        // 第一轮
+        // 脉冲 1：开泵，1s 后湿度微抖到 0.36 仍继续抽水（不被抖动切停）
         assert_eq!(c.update(), Action::PumpOn);
-        c.clock().advance(Duration::from_secs(11));
-        assert_eq!(c.update(), Action::PumpOff); // → Soak, count=1
-        // 渗透期满 → 第二轮
-        c.clock().advance(Duration::from_secs(61));
-        assert_eq!(c.update(), Action::PumpOn);
-        c.clock().advance(Duration::from_secs(11));
-        assert_eq!(c.update(), Action::PumpOff); // → Soak, count=2
-        assert_eq!(c.daily_count(), 2);
-
-        // 再次渗透期满，但已达每日上限 → 不再开泵，会话结束
-        c.clock().advance(Duration::from_secs(61));
+        c.clock().advance(Duration::from_secs(1));
         assert_eq!(c.update(), Action::None);
+        assert!(c.pump_is_on());
+        c.clock().advance(Duration::from_secs(5));
+        assert_eq!(c.update(), Action::PumpOff); // 脉冲 1 完 → Soak
+        assert_eq!(c.state(), WateringState::Soak);
+        assert_eq!(c.daily_count(), 0);
+
+        // 脉冲 2
+        c.clock().advance(Duration::from_secs(10));
+        assert_eq!(c.update(), Action::PumpOn);
+        c.clock().advance(Duration::from_secs(5));
+        assert_eq!(c.update(), Action::PumpOff); // 脉冲 2 完 → Soak
+        assert_eq!(c.state(), WateringState::Soak);
+
+        // 脉冲 3（达到 max_pulses_per_session=3）→ 整次会话结束，daily_count = 1
+        c.clock().advance(Duration::from_secs(10));
+        assert_eq!(c.update(), Action::PumpOn);
+        c.clock().advance(Duration::from_secs(5));
+        assert_eq!(c.update(), Action::PumpOff);
         assert_eq!(c.state(), WateringState::Idle);
-        assert_eq!(c.daily_count(), 2);
+        assert_eq!(c.session_pulses_done(), 3);
+        assert_eq!(c.daily_count(), 1);
     }
 
     /// 渗透等待期间水位变低 → 会话结束，不续浇。
@@ -750,7 +838,8 @@ mod tests {
         let mut c = Controller::new(clk, moist, lvl, pump, stor, cfg());
 
         assert_eq!(c.update(), Action::PumpOn); // dry
-        assert_eq!(c.update(), Action::PumpOff); // wet, count=1
+        c.clock().advance(Duration::from_secs(10));
+        assert_eq!(c.update(), Action::PumpOff); // pulse done, count=1
         // 立刻又干，但间隔不足 → 不浇
         assert_eq!(c.update(), Action::None);
         assert_eq!(c.state(), WateringState::Idle);
@@ -803,6 +892,7 @@ mod tests {
             // 为简化，推进时钟
             c.clock().advance(Duration::from_secs(61));
             assert_eq!(c.update(), Action::PumpOn, "cycle {} on", i);
+            c.clock().advance(Duration::from_secs(10));
             assert_eq!(c.update(), Action::PumpOff, "cycle {} off", i);
         }
         assert_eq!(c.daily_count(), 3);
@@ -824,6 +914,7 @@ mod tests {
         // 浇一次
         c.clock().advance(Duration::from_secs(61));
         assert_eq!(c.update(), Action::PumpOn);
+        c.clock().advance(Duration::from_secs(10));
         assert_eq!(c.update(), Action::PumpOff);
         assert_eq!(c.daily_count(), 1);
 
@@ -833,6 +924,7 @@ mod tests {
         assert_eq!(c.update(), Action::PumpOn);
         assert_eq!(c.daily_count(), 0); // 重置后尚未停泵，计数为 0
         // 停泵后计数变为 1（新的一天的第一次）
+        c.clock().advance(Duration::from_secs(10));
         assert_eq!(c.update(), Action::PumpOff);
         assert_eq!(c.daily_count(), 1);
     }

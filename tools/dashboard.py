@@ -1037,7 +1037,7 @@ function renderTable(records) {
     if (f === "wakeup" && r.reason !== "wakeup") return false;
     if (f === "before_sleep" && r.reason !== "before_sleep") return false;
     if (f === "backfill" && r.reason !== "backfill") return false;
-    if (f === "watered" && !(r.reason === "watered" || r.pump_on === 1)) return false;
+    if (f === "watered" && !(r.reason === "watered" || r.reason === "watering" || r.reason === "soak" || r.pump_on === 1)) return false;
     if (f === "alert" && !(r.online === 0 || (r.battery_v != null && r.battery_v < 3.4) || r.probe_ok === false)) return false;
     if (q) {
       const hay = `${r.ts} ${r.reason} ${r.state} ${r.reset_reason} ${r.charge_state} ${r.note}`.toLowerCase();
@@ -1052,7 +1052,7 @@ function renderTable(records) {
     const batTxt = r.battery_v != null ? `${r.battery_v.toFixed(3)}V (${r.battery_pct ?? "—"}%)` : "—";
     const chgCls = r.charge_state === "Charging" ? "pill-blue" : r.charge_state === "Full" ? "pill-green" : "pill-muted";
     const chgTxt = r.charge_state || "—";
-    const evCls = r.online === 0 ? "pill-red" : r.reason === "backfill" ? "pill-amber" : r.reason === "wakeup" ? "pill-green" : r.reason === "watered" ? "pill-blue" : "pill-muted";
+    const evCls = r.online === 0 ? "pill-red" : r.reason === "backfill" ? "pill-amber" : r.reason === "wakeup" ? "pill-green" : (r.reason === "watered" || r.reason === "watering" || r.reason === "soak") ? "pill-blue" : "pill-muted";
     const moistTxt = r.moisture_pct != null ? `${r.moisture_pct.toFixed(1)}% (${r.moisture_raw ?? "—"})` : "—";
     return `<tr>
       <td>${fmtTime(r.epoch)}</td>

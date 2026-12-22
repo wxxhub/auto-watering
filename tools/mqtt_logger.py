@@ -74,9 +74,17 @@ def append_record(j: dict, reason: str, override_dt: Optional[datetime.datetime]
     state_str = j.get("state") or ""
     rr = j.get("reset_reason") or ""
 
+    sag = j.get("pump_sag") or {}
+    drop_mv = sag.get("drop_mv")
+    sag_tag = (
+        f", sag={drop_mv}mV"
+        if isinstance(drop_mv, (int, float))
+        and (pump_on or reason in ("watering", "soak", "watered"))
+        else ""
+    )
     bv_s = f"{bv:.3f}" if isinstance(bv, (int, float)) else ""
     bp_s = str(bp) if bp is not None else ""
-    note = f"mqtt:{reason} ({state_str}, {rr})"
+    note = f"mqtt:{reason} ({state_str}, {rr}{sag_tag})"
 
     with open(CSV_PATH, "a", encoding="utf-8") as f:
         f.write(
@@ -101,6 +109,8 @@ def append_record(j: dict, reason: str, override_dt: Optional[datetime.datetime]
         "raw_wet": wet,
         "water_level": lvl,
         "pump_on": pump_on,
+        "pump_sag": sag if sag else None,
+        "session_pulses_done": j.get("session_pulses_done"),
         "daily_count": dc,
         "daily_limit": dl,
         "rssi_dbm": rssi if isinstance(rssi, (int, float)) else None,
@@ -180,6 +190,7 @@ def main():
             up = int(j.get("uptime_s") or 0)
             st = str(j.get("state") or "")
             dc = int(j.get("daily_count") or 0)
+            pump_on_now = 1 if j.get("pump_on") else 0
 
             reason = None
             if st.startswith("Sleeping"):
@@ -188,6 +199,14 @@ def main():
             elif last_uptime >= 0 and up < last_uptime:
                 reason = "wakeup"
             elif last_count >= 0 and dc != last_count:
+                reason = "watered"
+            elif pump_on_now == 1 or st == "Watering":
+                # 抽水期间高频逐秒入库，完整记录压降与湿度爬坡
+                reason = "watering"
+            elif st == "Soak":
+                # 脉冲冷却渗透期间高频入库，记录水分下渗与电压回弹
+                reason = "soak"
+            elif last_state in ("Watering", "Soak", "手动") and st == "Idle":
                 reason = "watered"
             elif now_ts - last_write_ts >= 1500:
                 reason = "periodic_30m"

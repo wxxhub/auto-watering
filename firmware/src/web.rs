@@ -133,6 +133,18 @@ pub fn start(
             u.pump_duration_s = Some(v);
             changed = true;
         }
+        if let Some(v) = query_param(&uri, "pulse_pause").and_then(|x| x.parse::<u64>().ok()) {
+            u.pulse_pause_s = Some(v);
+            changed = true;
+        }
+        if let Some(v) = query_param(&uri, "pulse_count").and_then(|x| x.parse::<u32>().ok()) {
+            u.pulse_count = Some(v);
+            changed = true;
+        }
+        if let Some(v) = query_param(&uri, "daily_limit").and_then(|x| x.parse::<u32>().ok()) {
+            u.daily_limit = Some(v);
+            changed = true;
+        }
         if let Some(v) = query_param(&uri, "raw_dry") {
             let val = if v == "now" {
                 Some(st.lock().unwrap().moisture_raw)
@@ -189,6 +201,14 @@ pub fn start(
         }
         if let Some(v) = query_param(&uri, "moisture_threshold").and_then(|x| x.parse::<u8>().ok()) {
             u.moisture_threshold_pct = Some(v);
+            changed = true;
+        }
+        if let Some(v) = query_param(&uri, "water_start_h").and_then(|x| x.parse::<u8>().ok()) {
+            u.water_start_h = Some(v);
+            changed = true;
+        }
+        if let Some(v) = query_param(&uri, "water_end_h").and_then(|x| x.parse::<u8>().ok()) {
+            u.water_end_h = Some(v);
             changed = true;
         }
         if let Some(v) = query_param(&uri, "night_sleep_secs").and_then(|x| x.parse::<u64>().ok()) {
@@ -351,6 +371,14 @@ pub fn render_json(s: &Snapshot) -> String {
         "pump_on": s.pump_on,
         "pump_manual": s.pump_manual,
         "pump_duration_s": s.pump_duration_s,
+        "pulse_pause_s": s.pulse_pause_s,
+        "pulse_count": s.pulse_count,
+        "session_pulses_done": s.session_pulses_done,
+        "pump_sag": {
+            "v_pre": s.pump_v_pre,
+            "v_min": s.pump_v_min,
+            "drop_mv": s.pump_v_drop_mv,
+        },
         "daily_count": s.daily_count,
         "daily_limit": s.daily_limit,
         "wifi_ok": s.wifi_ok,
@@ -381,6 +409,8 @@ pub fn render_json(s: &Snapshot) -> String {
         },
         "mqtt_url": s.mqtt_url,
         "moisture_threshold_pct": s.moisture_threshold_pct,
+        "water_start_h": s.water_start_h,
+        "water_end_h": s.water_end_h,
         "oled_on": s.oled_on,
         "oled_mode": s.oled_mode,
     })
@@ -486,12 +516,24 @@ pre{{background:#000;color:#9f9;padding:8px;border-radius:8px;font-size:11px;max
 </div>
 
 <div class="c">
-  <div class="m">水泵控制</div>
-  <div class="r"><span>每次开启时长(秒)</span>
-    <input id="pdur" class="ni" type="number" value="{pdur}" onchange="cfg('pump_duration='+this.value)">
+  <div class="m">水泵控制（脉冲分段浇水 · 存 NVS）</div>
+  <div class="r"><span>单次脉冲时长(秒)</span>
+    <input id="pdur" class="ni" type="number" min="2" max="120" value="{pdur}" onchange="cfg('pump_duration='+this.value)">
+  </div>
+  <div class="r"><span>脉冲间歇冷却(秒)</span>
+    <input id="ppau" class="ni" type="number" min="3" max="300" value="{ppau}" onchange="cfg('pulse_pause='+this.value)">
+  </div>
+  <div class="r"><span>单次浇水脉冲次数</span>
+    <input id="pcnt" class="ni" type="number" min="1" max="20" value="{pcnt}" onchange="cfg('pulse_count='+this.value)">
+  </div>
+  <div class="r"><span>每日最多浇水次数</span>
+    <input id="dlim" class="ni" type="number" min="1" max="10" value="{dlim}" onchange="cfg('daily_limit='+this.value)">
   </div>
   <div class="r"><span>低于此湿度自动浇水(%)</span>
     <input id="mthr" class="ni" type="number" min="10" max="90" value="{mthr}" onchange="cfg('moisture_threshold='+this.value)">
+  </div>
+  <div class="r"><span>自动浇水时段(0~0=按季节日照)</span>
+    <span><input id="wsh" class="ni" style="width:48px" type="number" min="0" max="23" value="{wsh}" onchange="cfg('water_start_h='+this.value)"> ~ <input id="weh" class="ni" style="width:48px" type="number" min="0" max="24" value="{weh}" onchange="cfg('water_end_h='+this.value)"></span>
   </div>
   <div class="row">
     <button style="background:#e5484d;color:#fff" onclick="pump('on')">手动开</button>
@@ -606,7 +648,12 @@ setInterval(()=>{{var a=document.activeElement;if(!a||a.tagName!='INPUT')if(!ses
         ip = s.ip,
         rst = s.reset_reason,
         pdur = s.pump_duration_s,
+        ppau = s.pulse_pause_s,
+        pcnt = s.pulse_count,
+        dlim = s.daily_limit,
         mthr = s.moisture_threshold_pct,
+        wsh = s.water_start_h,
+        weh = s.water_end_h,
         modem_checked = modem_checked,
         sleep_checked = sleep_checked,
         vin_checked = vin_checked,

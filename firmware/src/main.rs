@@ -58,8 +58,44 @@ const DEFAULT_SLEEP_SECS: u64 = 30 * 60;
 const NIGHT_SLEEP_SECS: u64 = 2 * 3600;
 /// 默认 MQTT 上报地址（可在网页或 /config?mqtt_url=... 动态修改并存 NVS；留空即关闭 MQTT）。
 const DEFAULT_MQTT_URL: &str = "mqtt://192.168.31.251:1883";
-/// 默认自动浇水湿度阈值（百分比 10~90，可在网页或 /config?moisture_threshold=40 动态修改并存 NVS）。
-const DEFAULT_MOISTURE_THRESHOLD_PCT: u64 = 40;
+/// 默认单次脉冲浇水时长（秒）、脉冲间隔散热/渗透时长（秒）、单次脉冲次数、每日最多浇水次数（均存 NVS 可在线配）。
+const DEFAULT_PUMP_DURATION_SECS: u64 = 5;
+const DEFAULT_PULSE_PAUSE_SECS: u64 = 10;
+const DEFAULT_PULSE_COUNT: u64 = 10;
+const DEFAULT_DAILY_LIMIT: u64 = 5;
+/// 默认自动浇水湿度阈值（百分比 10~90，可在网页或 /config?moisture_threshold=35 动态修改并存 NVS）。
+const DEFAULT_MOISTURE_THRESHOLD_PCT: u64 = 35;
+/// 默认允许自动浇水的白天时段（北京时间，左闭右开；0~0 表示按季节日照自动匹配：冬11~2月 08:00~16:00，其余3~10月 07:00~17:00；0~24 表示全天允许）。
+const DEFAULT_WATER_START_HOUR: u64 = 0;
+const DEFAULT_WATER_END_HOUR: u64 = 0;
+
+/// 由北京时间 Unix 秒数计算 (月份 1..=12, 小时 0..=23)，基于 Howard Hinnant 历法公式。
+fn bj_month_hour(unix_s: u64) -> (u8, u8) {
+    let bj = unix_s + 8 * 3600;
+    let hour = ((bj % 86400) / 3600) as u8;
+    let z = (bj / 86400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (m as u8, hour)
+}
+
+/// 根据配置与当前季节日照计算当前生效的白天浇水窗口 (start_h, end_h)。
+fn effective_water_window(start_h: u8, end_h: u8, month: u8) -> (u8, u8) {
+    if start_h == 0 && end_h == 0 {
+        // 冬季日照短（11~2月）：08:00~16:00；春夏秋日照长（3~10月）：07:00~17:00
+        if matches!(month, 11 | 12 | 1 | 2) {
+            (8, 16)
+        } else {
+            (7, 17)
+        }
+    } else {
+        (start_h, end_h)
+    }
+}
 /// 每次唤醒的默认醒着窗口（秒）。
 const DEFAULT_AWAKE_WINDOW_SECS: u64 = 60;
 /// OLED 自动息屏超时（秒）：开机/按键/浇水/网页访问后亮屏 30 秒自动熄灭。
@@ -324,6 +360,9 @@ impl LogRing {
 #[derive(Clone, Default)]
 pub struct ConfigUpdate {
     pub pump_duration_s: Option<u64>,
+    pub pulse_pause_s: Option<u64>,
+    pub pulse_count: Option<u32>,
+    pub daily_limit: Option<u32>,
     pub raw_dry: Option<u16>,
     pub raw_wet: Option<u16>,
     pub sleep_enabled: Option<bool>,
@@ -346,6 +385,9 @@ pub struct ConfigUpdate {
     pub mqtt_url: Option<String>,
     /// 自动浇水土壤湿度阈值（百分比 10~90）
     pub moisture_threshold_pct: Option<u8>,
+    /// 允许自动浇水起止小时（北京时间 0~24，左闭右开；起止相等表示全天允许）
+    pub water_start_h: Option<u8>,
+    pub water_end_h: Option<u8>,
     /// 夜间深睡时长（秒；21:00~07:00 生效，0 表示与白天一致）
     pub night_sleep_secs: Option<u64>,
 }
@@ -394,8 +436,15 @@ pub struct Snapshot {
     pub batt_src: String,
     /// 水泵处于手动模式（非自动浇花控制）
     pub pump_manual: bool,
-    /// 每次水泵开启时间（秒），用于自动与手动
+    /// 每次脉冲开泵时间（秒）、脉冲间歇散热时长（秒）、单次浇水脉冲次数、当前会话已完成脉冲数
     pub pump_duration_s: u64,
+    pub pulse_pause_s: u64,
+    pub pulse_count: u32,
+    pub session_pulses_done: u32,
+    /// 最近一次开泵的电池压降统计（监控电机负载/憋压波动）
+    pub pump_v_pre: Option<f32>,
+    pub pump_v_min: Option<f32>,
+    pub pump_v_drop_mv: Option<i32>,
     /// 休眠配置与实时倒计时
     pub sleep_enabled: bool,
     pub sleep_secs: u64,
@@ -406,6 +455,8 @@ pub struct Snapshot {
     pub sleep_in_s: Option<u64>,
     pub mqtt_url: String,
     pub moisture_threshold_pct: u8,
+    pub water_start_h: u8,
+    pub water_end_h: u8,
     pub oled_on: bool,
     pub oled_mode: u8,
 }
@@ -916,6 +967,9 @@ fn main() -> Result<()> {
     // 从 NVS 读取用户可配置参数
     let (
         mut pump_dur,
+        mut pulse_pause_s,
+        mut pulse_count,
+        mut daily_limit,
         init_raw_dry,
         init_raw_wet,
         mut sleep_enabled,
@@ -927,6 +981,8 @@ fn main() -> Result<()> {
         mut oled_mode,
         mut mqtt_url,
         mut moisture_threshold_pct,
+        mut water_start_h,
+        mut water_end_h,
     ) = {
         let nvs = EspNvs::new(nvs_partition.clone(), "watering", true)?;
         let mut url_buf = [0u8; 128];
@@ -937,7 +993,26 @@ fn main() -> Result<()> {
             .map(|s| s.to_string())
             .unwrap_or_else(|| DEFAULT_MQTT_URL.to_string());
         (
-            nvs.get_u64("pump_dur").ok().flatten().unwrap_or(30),
+            nvs.get_u64("pump_dur")
+                .ok()
+                .flatten()
+                .unwrap_or(DEFAULT_PUMP_DURATION_SECS)
+                .clamp(2, 120),
+            nvs.get_u64("pulse_pau")
+                .ok()
+                .flatten()
+                .unwrap_or(DEFAULT_PULSE_PAUSE_SECS)
+                .clamp(3, 300),
+            nvs.get_u64("pulse_cnt")
+                .ok()
+                .flatten()
+                .unwrap_or(DEFAULT_PULSE_COUNT)
+                .clamp(1, 20) as u32,
+            nvs.get_u64("day_lim")
+                .ok()
+                .flatten()
+                .unwrap_or(DEFAULT_DAILY_LIMIT)
+                .clamp(1, 10) as u32,
             nvs.get_u64("raw_dry")
                 .ok()
                 .flatten()
@@ -971,10 +1046,20 @@ fn main() -> Result<()> {
                 .flatten()
                 .unwrap_or(DEFAULT_MOISTURE_THRESHOLD_PCT)
                 .clamp(10, 90) as u8,
+            nvs.get_u64("w_start_h")
+                .ok()
+                .flatten()
+                .unwrap_or(DEFAULT_WATER_START_HOUR)
+                .min(23) as u8,
+            nvs.get_u64("w_end_h")
+                .ok()
+                .flatten()
+                .unwrap_or(DEFAULT_WATER_END_HOUR)
+                .min(24) as u8,
         )
     };
     logs.push(format!(
-        "[cfg] dur={pump_dur}s thr={moisture_threshold_pct}% dry={init_raw_dry} wet={init_raw_wet} sleep={sleep_enabled}({sleep_secs}s/night {night_sleep_secs}s/wake {awake_secs}s) mqtt={mqtt_url}"
+        "[cfg] pulse={pump_dur}s/{pulse_pause_s}s x{pulse_count} day_lim={daily_limit} thr={moisture_threshold_pct}% win={water_start_h:02}:00-{water_end_h:02}:00 dry={init_raw_dry} wet={init_raw_wet} sleep={sleep_enabled}({sleep_secs}s/night {night_sleep_secs}s/wake {awake_secs}s) mqtt={mqtt_url}"
     ));
 
     let peripherals = Peripherals::take()?;
@@ -1063,6 +1148,9 @@ fn main() -> Result<()> {
         ota_slot: slot_label,
         reset_reason: reason_str,
         pump_duration_s: pump_dur,
+        pulse_pause_s,
+        pulse_count,
+        daily_limit,
         raw_dry: init_raw_dry,
         raw_wet: init_raw_wet,
         probe_ok: true,
@@ -1076,6 +1164,8 @@ fn main() -> Result<()> {
         modem_sleep,
         mqtt_url: mqtt_url.clone(),
         moisture_threshold_pct,
+        water_start_h,
+        water_end_h,
         ..Default::default()
     }));
     let cfg_update = Arc::new(Mutex::new(ConfigUpdate::default()));
@@ -1102,18 +1192,19 @@ fn main() -> Result<()> {
                 wifi_handle = Some(w);
                 apply_wifi_ps(modem_sleep, &logs);
 
-                // NTP 对时：ESP32 深睡期间 RTC 持续走时，若系统时间已有效则跳过阻塞等待（省 3~6s 射频功耗）
+                // NTP 对时：
+                // - 冷启动或 RTC 无效时阻塞等待最多 10s 确保时间就绪；
+                // - 深睡定时唤醒且 RTC 已有效时，直接后台非阻塞启动 SNTP（0ms 阻塞、利用既有 20s 唤醒窗口静默纠偏，防止多日深睡时钟漂移十几分钟）
                 let cur_unix = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or(Duration::ZERO)
                     .as_secs();
-                let is_timer_wake = wakeup == esp_idf_svc::sys::esp_sleep_source_t_ESP_SLEEP_WAKEUP_TIMER;
-                if cur_unix < 1_700_000_000 || !is_timer_wake {
-                    match esp_idf_svc::sntp::EspSntp::new(&esp_idf_svc::sntp::SntpConf {
-                        servers: ["ntp.aliyun.com", "ntp.tencent.com", "cn.pool.ntp.org"],
-                        ..Default::default()
-                    }) {
-                        Ok(sntp) => {
+                match esp_idf_svc::sntp::EspSntp::new(&esp_idf_svc::sntp::SntpConf {
+                    servers: ["ntp.aliyun.com", "ntp.tencent.com", "cn.pool.ntp.org"],
+                    ..Default::default()
+                }) {
+                    Ok(sntp) => {
+                        if cur_unix < 1_700_000_000 || !is_timer_wake {
                             let deadline = Instant::now() + Duration::from_secs(10);
                             loop {
                                 if sntp.get_sync_status()
@@ -1128,12 +1219,12 @@ fn main() -> Result<()> {
                                 }
                                 thread::sleep(Duration::from_millis(400));
                             }
-                            _sntp = Some(sntp);
+                        } else {
+                            logs.push("[time] RTC valid; background SNTP drift correction started");
                         }
-                        Err(e) => logs.push(format!("[time] sntp init failed: {e}")),
+                        _sntp = Some(sntp);
                     }
-                } else {
-                    logs.push("[time] RTC valid across deep sleep (NTP skipped)");
+                    Err(e) => logs.push(format!("[time] sntp init failed: {e}")),
                 }
 
                 // 拉取天气：仅冷启动/常驻模式拉取，深睡定时唤醒跳过以省电（省 5~10s 联网功耗）
@@ -1261,14 +1352,16 @@ fn main() -> Result<()> {
     let storage = NvsStorage::new(nvs_partition.clone())?;
     let config = WateringConfig {
         moisture_threshold: moisture_threshold_pct as f32 / 100.0,
-        min_watering_interval: Duration::from_secs(60 * 60),
+        // 最小浇水间隔改为 5 分钟（仅防同一次唤醒窗口内重复重入，绝不卡 30 分钟深睡唤醒周期）
+        min_watering_interval: Duration::from_secs(5 * 60),
         max_single_water_time: Duration::from_secs(pump_dur),
-        soak_duration: Duration::from_secs(3 * 60),
-        daily_watering_limit: 5,
+        soak_duration: Duration::from_secs(pulse_pause_s),
+        max_pulses_per_session: pulse_count,
+        stop_hysteresis: 0.10,
+        daily_watering_limit: daily_limit,
         day_duration: Duration::from_secs(24 * 60 * 60),
         low_water_protection: true,
     };
-    let daily_limit = config.daily_watering_limit;
 
     let mut controller = Controller::new(
         clock,
@@ -1289,7 +1382,13 @@ fn main() -> Result<()> {
     ));
 
     // —— 主控制循环 ——
-    let mut awake_deadline = Instant::now() + Duration::from_secs(awake_secs);
+    // 定时唤醒且断网时（WiFi 2 次短超时均失败），仅醒 5 秒完成传感器采集/离线自动浇水判断/存 NVS 后立刻入睡省电
+    let init_awake_secs = if !wifi_ok && is_timer_wake && sleep_enabled {
+        awake_secs.min(5)
+    } else {
+        awake_secs
+    };
+    let mut awake_deadline = Instant::now() + Duration::from_secs(init_awake_secs);
     let mut oled_deadline = Instant::now();
     // 屏幕默认长关：仅充电中 / 按键(BOOT/IO4) / 网页主动点亮时开启
     let mut oled_is_on = false;
@@ -1306,8 +1405,12 @@ fn main() -> Result<()> {
     let mut last_charge_state = ChargeState::Discharging;
     let mut full_since: Option<Instant> = None;
     let mut last_bat: Option<(f32, u8)> = boot_bat;
+    let mut pump_v_pre: Option<f32> = None;
+    let mut pump_v_min: Option<f32> = None;
+    let mut pump_v_drop_mv: Option<i32> = None;
     let mut batt_low_lock = false;
     let mut batt_low_logged = false;
+    let mut water_win_logged = false;
     let mut critical_batt_ticks: u32 = 0;
     let mut low_batt_shutdown = false;
     let sleep_target_secs: u64 = loop {
@@ -1365,6 +1468,9 @@ fn main() -> Result<()> {
             }
         }
         if pending.pump_duration_s.is_some()
+            || pending.pulse_pause_s.is_some()
+            || pending.pulse_count.is_some()
+            || pending.daily_limit.is_some()
             || pending.raw_dry.is_some()
             || pending.raw_wet.is_some()
             || pending.sleep_enabled.is_some()
@@ -1376,16 +1482,42 @@ fn main() -> Result<()> {
             || pending.oled_mode.is_some()
             || pending.mqtt_url.is_some()
             || pending.moisture_threshold_pct.is_some()
+            || pending.water_start_h.is_some()
+            || pending.water_end_h.is_some()
             || pending.night_sleep_secs.is_some()
         {
             let mut nvs = EspNvs::new(nvs_partition.clone(), "watering", true).ok();
             if let Some(d) = pending.pump_duration_s {
-                pump_dur = d.clamp(3, 300);
+                pump_dur = d.clamp(2, 120);
                 controller.config_mut().max_single_water_time = Duration::from_secs(pump_dur);
                 if let Some(ref n) = nvs {
                     let _ = n.set_u64("pump_dur", pump_dur);
                 }
                 logs.push(format!("[cfg] pump_duration = {pump_dur}s"));
+            }
+            if let Some(p) = pending.pulse_pause_s {
+                pulse_pause_s = p.clamp(3, 300);
+                controller.config_mut().soak_duration = Duration::from_secs(pulse_pause_s);
+                if let Some(ref n) = nvs {
+                    let _ = n.set_u64("pulse_pau", pulse_pause_s);
+                }
+                logs.push(format!("[cfg] pulse_pause = {pulse_pause_s}s"));
+            }
+            if let Some(c) = pending.pulse_count {
+                pulse_count = c.clamp(1, 20);
+                controller.config_mut().max_pulses_per_session = pulse_count;
+                if let Some(ref n) = nvs {
+                    let _ = n.set_u64("pulse_cnt", pulse_count as u64);
+                }
+                logs.push(format!("[cfg] pulse_count = {pulse_count}"));
+            }
+            if let Some(dl) = pending.daily_limit {
+                daily_limit = dl.clamp(1, 10);
+                controller.config_mut().daily_watering_limit = daily_limit;
+                if let Some(ref n) = nvs {
+                    let _ = n.set_u64("day_lim", daily_limit as u64);
+                }
+                logs.push(format!("[cfg] daily_limit = {daily_limit}"));
             }
             if let Some(dry) = pending.raw_dry {
                 let wet = soil_cal.raw_wet.load(Ordering::Relaxed);
@@ -1494,6 +1626,24 @@ fn main() -> Result<()> {
                 }
                 logs.push(format!("[cfg] moisture_threshold = {moisture_threshold_pct}%"));
             }
+            if let Some(sh) = pending.water_start_h {
+                water_start_h = sh.min(23);
+                if let Some(ref n) = nvs {
+                    let _ = n.set_u64("w_start_h", water_start_h as u64);
+                }
+                logs.push(format!(
+                    "[cfg] water_window = {water_start_h:02}:00-{water_end_h:02}:00"
+                ));
+            }
+            if let Some(eh) = pending.water_end_h {
+                water_end_h = eh.min(24);
+                if let Some(ref n) = nvs {
+                    let _ = n.set_u64("w_end_h", water_end_h as u64);
+                }
+                logs.push(format!(
+                    "[cfg] water_window = {water_start_h:02}:00-{water_end_h:02}:00"
+                ));
+            }
             if let Some(ns) = pending.night_sleep_secs {
                 night_sleep_secs = if ns == 0 { 0 } else { ns.clamp(60, 86400) };
                 if let Some(ref n) = nvs {
@@ -1512,12 +1662,45 @@ fn main() -> Result<()> {
         let t = boot_instant.elapsed().as_secs();
         let pump_was_on = pump_shared.lock().unwrap().is_on();
         let mode = *pump_mode.lock().unwrap();
+        // 白天自动浇水时段判断（北京时间：0~0 自动按季节日照 冬08~16/夏07~17；0~24 全天；时间未同步放行兜底）
+        let (eff_w_start, eff_w_end, auto_water_allowed) = {
+            let unix_s = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or(Duration::ZERO)
+                .as_secs();
+            if unix_s < 1_700_000_000 {
+                (water_start_h, water_end_h, true)
+            } else {
+                let (bj_m, bj_h) = bj_month_hour(unix_s);
+                let (sh, eh) = effective_water_window(water_start_h, water_end_h, bj_m);
+                let ok = if sh == eh || (sh == 0 && eh >= 24) {
+                    true
+                } else if sh < eh {
+                    bj_h >= sh && bj_h < eh
+                } else {
+                    bj_h >= sh || bj_h < eh
+                };
+                (sh, eh, ok)
+            }
+        };
+        let auto_water_deferred =
+            !auto_water_allowed && controller.state() == watering_core::WateringState::Idle;
         if mode == PumpMode::Auto {
             manual_start_time = None;
             if batt_low_lock {
                 // 电池 <3.40V 禁泵保护，防止大电流抽水拉崩电池
                 pump_shared.lock().unwrap().set_on(false);
+            } else if auto_water_deferred {
+                // 非白天浇水时段：不触发新浇水（等天亮回温+有太阳再浇，保护冬夜薄荷根系与电池）
+                pump_shared.lock().unwrap().set_on(false);
+                if !water_win_logged {
+                    logs.push(format!(
+                        "[water] outside {eff_w_start:02}:00-{eff_w_end:02}:00 daylight window, auto-watering paused"
+                    ));
+                    water_win_logged = true;
+                }
             } else {
+                water_win_logged = false;
                 match controller.update() {
                     watering_core::Action::PumpOn => logs.push(format!(
                         "PUMP ON  moisture={:.2} (raw={})",
@@ -1557,15 +1740,37 @@ fn main() -> Result<()> {
                 pump_shared.lock().unwrap().set_on(false);
             }
         }
-        // 停泵瞬间屏蔽 45 秒充电趋势判定，防止抽水后电压回弹误锁 Charging
-        if pump_was_on && !pump_shared.lock().unwrap().is_on() {
+        let pump_now_fast = pump_shared.lock().unwrap().is_on();
+        let pump_edge = pump_was_on != pump_now_fast;
+        if !pump_was_on && pump_now_fast {
+            // 开泵边沿：记录开泵前静置基准电压，重置本轮最低谷
+            pump_v_pre = last_bat.map(|(v, _)| v);
+            pump_v_min = None;
+            pump_v_drop_mv = None;
+        }
+        // 停泵瞬间：记录本轮抽水压降，并屏蔽 45 秒充电趋势判定，防止抽水后电压回弹误锁 Charging
+        if pump_was_on && !pump_now_fast {
+            if let (Some(vp), Some(vm)) = (pump_v_pre, pump_v_min) {
+                let drop = ((vp - vm) * 1000.0).round() as i32;
+                pump_v_drop_mv = Some(drop);
+                logs.push(format!(
+                    "[pump] sag: pre={vp:.3}V min={vm:.3}V drop={drop}mV"
+                ));
+            }
             batt_tracker.blank(t, 45);
         }
 
-        // 每 2s 更新传感器 + 电池滤波/充放电识别 + 快照 + 电池保护（MQTT 改为 60s 心跳 + 状态变化即时推送）
-        if t / 2 != last_status / 2 {
-            // 即使处于低电禁泵或手动模式，也保持每 2s 实时采样土壤湿度，杜绝读数冻住
-            let live_moisture = if batt_low_lock || mode != PumpMode::Auto {
+        // 平时每 2s 采样一次；浇水脉冲或冷却渗透期间（以及开停泵瞬间）自动提频至 1s 高频采集，完整记录压降与渗透曲线
+        let watering_active =
+            pump_now_fast || controller.state() != watering_core::WateringState::Idle;
+        let sample_due = if watering_active || pump_edge {
+            t != last_status || pump_edge
+        } else {
+            t / 2 != last_status / 2
+        };
+        if sample_due {
+            // 即使处于低电禁泵、非白天浇水窗口或手动模式，也保持实时采样土壤湿度，杜绝读数冻住
+            let live_moisture = if batt_low_lock || auto_water_deferred || mode != PumpMode::Auto {
                 soil_shared.lock().unwrap().read_moisture()
             } else {
                 controller.last_moisture()
@@ -1586,7 +1791,17 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-            let (bat, charge_state, batt_src) = batt_tracker.update(t, battery.read(), hw_state);
+            let raw_bat_read = battery.read();
+            if pump_now_fast {
+                if let Some((rv, _)) = raw_bat_read {
+                    let cur_min = pump_v_min.map(|m| m.min(rv)).unwrap_or(rv);
+                    pump_v_min = Some(cur_min);
+                    if let Some(vp) = pump_v_pre {
+                        pump_v_drop_mv = Some(((vp - cur_min) * 1000.0).round() as i32);
+                    }
+                }
+            }
+            let (bat, charge_state, batt_src) = batt_tracker.update(t, raw_bat_read, hw_state);
             last_bat = bat;
 
             if charge_state != last_charge_state {
@@ -1660,7 +1875,7 @@ fn main() -> Result<()> {
                 critical_batt_ticks = 0;
             }
 
-            let ota_busy = ota_progress.lock().unwrap().phase == "downloading";
+            let ota_busy = matches!(ota_progress.lock().unwrap().phase.as_str(), "downloading" | "rebooting");
             let sleep_in_s = if sleep_enabled && !hold_awake && !ota_busy {
                 Some(awake_deadline.saturating_duration_since(Instant::now()).as_secs())
             } else {
@@ -1695,6 +1910,12 @@ fn main() -> Result<()> {
                 s.pump_on = pump_on_now;
                 s.pump_manual = manual_now;
                 s.pump_duration_s = pump_dur;
+                s.pulse_pause_s = pulse_pause_s;
+                s.pulse_count = pulse_count;
+                s.session_pulses_done = controller.session_pulses_done();
+                s.pump_v_pre = pump_v_pre;
+                s.pump_v_min = pump_v_min;
+                s.pump_v_drop_mv = pump_v_drop_mv;
                 s.daily_count = controller.daily_count();
                 s.daily_limit = daily_limit;
                 s.uptime_s = t;
@@ -1708,6 +1929,8 @@ fn main() -> Result<()> {
                 s.sleep_in_s = sleep_in_s;
                 s.mqtt_url = mqtt_url.clone();
                 s.moisture_threshold_pct = moisture_threshold_pct;
+                s.water_start_h = water_start_h;
+                s.water_end_h = water_end_h;
                 s.oled_on = oled_is_on;
                 s.oled_mode = oled_mode;
                 s.charge_state = charge_state.as_str().to_string();
@@ -1772,7 +1995,10 @@ fn main() -> Result<()> {
                 }
             }
 
-            // MQTT 省电上报：首次/状态变化立即推，空闲时每 60s 心跳一次（QoS1 确保送达）
+            // MQTT 上报频率：
+            // - 抽水中（pump_on）每 1s 高频推送（完整捕获瞬时压降与湿度爬坡）
+            // - 脉冲冷却渗透中（Soak）每 2s 推送（记录水分下渗与电压回弹）
+            // - 空闲待机保持 60s 心跳 + 状态变化即时推送（省电）
             let mqtt_sig = (
                 pump_on_now,
                 controller.daily_count(),
@@ -1783,10 +2009,18 @@ fn main() -> Result<()> {
                 probe_ok,
                 manual_now,
             );
+            let mqtt_interval_s = if pump_on_now {
+                1
+            } else if watering_active {
+                2
+            } else {
+                MQTT_HEARTBEAT_SECS
+            };
             let mqtt_due = last_mqtt_pub
-                .map(|ts| ts.elapsed() >= Duration::from_secs(MQTT_HEARTBEAT_SECS))
+                .map(|ts| ts.elapsed() >= Duration::from_secs(mqtt_interval_s))
                 .unwrap_or(true)
-                || last_mqtt_sig != Some(mqtt_sig);
+                || last_mqtt_sig != Some(mqtt_sig)
+                || pump_edge;
             if mqtt_due {
                 if let Some(client) = mqtt_client.as_mut() {
                     let json = web::render_json(&state.lock().unwrap());
@@ -1994,42 +2228,50 @@ fn main() -> Result<()> {
             }
         }
 
-        // WiFi 断线自动重连
-        if let Some(w) = wifi_handle.as_mut() {
-            if !w.is_connected().unwrap_or(false)
-                && last_reconnect.elapsed() >= Duration::from_secs(15)
-            {
-                logs.push("[wifi] disconnected, reconnecting...");
-                match w.connect() {
-                    Ok(()) => {
-                        w.wait_netif_up().ok();
-                        logs.push("[wifi] reconnected");
+        // WiFi 断线自动重连（深睡定时唤醒窗口极短，跳过重连避免临睡前多耗射频电）
+        if !(sleep_enabled && is_timer_wake) {
+            if let Some(w) = wifi_handle.as_mut() {
+                if !w.is_connected().unwrap_or(false)
+                    && last_reconnect.elapsed() >= Duration::from_secs(15)
+                {
+                    logs.push("[wifi] disconnected, reconnecting (8s cap)...");
+                    match wifi::reconnect_bounded(w, 8) {
+                        Ok(()) => logs.push("[wifi] reconnected"),
+                        Err(e) => logs.push(format!("[wifi] reconnect failed: {e:?}")),
                     }
-                    Err(e) => logs.push(format!("[wifi] reconnect failed: {e:?}")),
+                    last_reconnect = Instant::now();
                 }
-                last_reconnect = Instant::now();
             }
         }
 
-        // 检查是否进入深度睡眠（浇水/手动/OTA/暂停休眠时绝不睡；
+        // 检查是否进入深度睡眠（浇水脉冲/脉冲冷却 Soak/手动/OTA/暂停休眠时绝不睡；
         // 太阳能充电期间照常按周期深睡，把 99% 太阳能电流留给电池充电）
-        let ota_busy = ota_progress.lock().unwrap().phase == "downloading";
+        let ota_busy = matches!(ota_progress.lock().unwrap().phase.as_str(), "downloading" | "rebooting");
         if sleep_enabled
             && !hold_awake
             && !ota_busy
             && Instant::now() >= awake_deadline
-            && controller.state() != watering_core::WateringState::Watering
+            && controller.state() == watering_core::WateringState::Idle
             && *pump_mode.lock().unwrap() == PumpMode::Auto
         {
-            // 夜间（北京时间 21:00 ~ 07:00）自动拉长深睡到 night_sleep_secs（默认 2 小时），减少 75% 夜间射频唤醒
+            // 夜间（北京时间 21:00 ~ 07:00）自动拉长深睡到 night_sleep_secs（默认 2 小时），减少 75% 夜间射频唤醒；
+            // 清晨 07:00 边界自动截断：若距 07:00 不足 2 小时，按剩余时长截断（且不短于白天周期 sleep_secs），
+            // 确保一过 07:00 立刻恢复正常 30 分钟白天上报，绝不睡过头到 8~9 点。
             let unix_s = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or(Duration::ZERO)
                 .as_secs();
             let target = if night_sleep_secs > 0 && unix_s > 1_700_000_000 {
-                let bj_hour = ((unix_s + 8 * 3600) % 86400) / 3600;
+                let sec_in_day = (unix_s + 8 * 3600) % 86400;
+                let bj_hour = sec_in_day / 3600;
                 if bj_hour >= 21 || bj_hour < 7 {
-                    sleep_secs.max(night_sleep_secs)
+                    let night_target = sleep_secs.max(night_sleep_secs);
+                    if bj_hour < 7 {
+                        let to_7am = 7 * 3600 - sec_in_day;
+                        night_target.min(to_7am.max(sleep_secs))
+                    } else {
+                        night_target
+                    }
                 } else {
                     sleep_secs
                 }

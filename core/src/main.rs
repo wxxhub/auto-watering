@@ -16,6 +16,8 @@ fn main() {
         min_watering_interval: Duration::from_secs(60),
         max_single_water_time: Duration::from_secs(15),
         soak_duration: Duration::from_secs(60),
+        max_pulses_per_session: 5,
+        stop_hysteresis: 0.10,
         daily_watering_limit: 5,
         day_duration: Duration::from_secs(24 * 60 * 60),
         low_water_protection: true,
