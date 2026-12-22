@@ -848,7 +848,10 @@ impl Pump for IdfPump {
 #[derive(Clone, Copy, PartialEq)]
 pub enum PumpMode {
     Auto,
-    ManualOn,
+    /// 手动触发完整脉冲调度（走 Controller Watering/Soak 调度状态机）
+    ManualSchedule,
+    /// 不走调度的直接开关（持续开泵，仍按 PWM 软启动与安全超时运行）
+    DirectOn,
     ManualOff,
 }
 
@@ -971,15 +974,18 @@ fn console_task(state: Arc<Mutex<Snapshot>>, manual: Arc<Mutex<PumpMode>>, logs:
                         unsafe { esp_idf_svc::sys::esp_restart() };
                     } else if let Some(mode) = cmd.strip_prefix("pump ") {
                         let new_mode = match mode.trim() {
-                            "on" => PumpMode::ManualOn,
+                            "on" | "schedule" => PumpMode::ManualSchedule,
+                            "direct" => PumpMode::DirectOn,
                             "off" => PumpMode::ManualOff,
                             "auto" => PumpMode::Auto,
                             _ => {
-                                println!("[console] usage: pump on|off|auto");
+                                println!("[console] usage: pump on|direct|off|auto");
                                 continue;
                             }
                         };
-                        if new_mode == PumpMode::ManualOn && state.lock().unwrap().level == "Low" {
+                        if matches!(new_mode, PumpMode::ManualSchedule | PumpMode::DirectOn)
+                            && state.lock().unwrap().level == "Low"
+                        {
                             logs.push("[console] pump ON denied: water level Low");
                         } else {
                             *manual.lock().unwrap() = new_mode;
@@ -1502,6 +1508,8 @@ fn main() -> Result<()> {
     let mut last_mqtt_pub: Option<Instant> = None;
     let mut last_mqtt_sig: Option<(bool, u32, ChargeState, bool, bool, bool, bool, bool)> = None;
     let mut manual_start_time: Option<Instant> = None;
+    let mut manual_sched_started = false;
+    const DIRECT_PUMP_MAX_SECS: u64 = 120;
     let mut anim_frame: u32 = 0;
     let mut demo_start: Option<Instant> = None;
     let mut demo_secs: u64 = DEMO_ANIM_SECS;
@@ -1820,8 +1828,10 @@ fn main() -> Result<()> {
             !auto_water_allowed && controller.state() == watering_core::WateringState::Idle;
         if mode == PumpMode::Auto {
             manual_start_time = None;
+            manual_sched_started = false;
             if batt_low_lock || brownout_pump_lock {
                 // 电池 <3.40V 禁泵保护，或本轮由 rst=9 欠压重启触发熔断锁，禁止自动开泵防死循环
+                let _ = controller.cancel_session();
                 pump_shared.lock().unwrap().set_on(false);
             } else if auto_water_deferred {
                 // 非白天浇水时段：不触发新浇水（等天亮回温+有太阳再浇，保护冬夜薄荷根系与电池）
@@ -1849,29 +1859,87 @@ fn main() -> Result<()> {
                     watering_core::Action::None => {}
                 }
             }
-        } else {
-            let on = mode == PumpMode::ManualOn && !batt_low_lock;
-            if on {
+        } else if mode == PumpMode::ManualSchedule {
+            manual_start_time = None;
+            if batt_low_lock {
+                let _ = controller.cancel_session();
+                manual_sched_started = false;
+                *pump_mode.lock().unwrap() = PumpMode::Auto;
+                logs.push("MANUAL SCHEDULE ABORT (battery low <3.40V)");
+            } else if !manual_sched_started {
+                manual_sched_started = true;
+                match controller.start_manual_session() {
+                    watering_core::Action::PumpOn => logs.push(format!(
+                        "MANUAL SCHEDULE ON ({pump_dur}s/{pulse_pause_s}s x{pulse_count}, pwr={pump_power_pct}%)"
+                    )),
+                    _ => {
+                        manual_sched_started = false;
+                        *pump_mode.lock().unwrap() = PumpMode::Auto;
+                        logs.push("MANUAL SCHEDULE DENIED (low water or busy)");
+                    }
+                }
+            } else {
+                match controller.update() {
+                    watering_core::Action::PumpOn => logs.push(format!(
+                        "MANUAL PULSE ON  ({}/{}) moisture={:.2} (raw={})",
+                        controller.session_pulses_done() + 1,
+                        pulse_count,
+                        controller.last_moisture(),
+                        soil_cal.last_raw.load(Ordering::Relaxed)
+                    )),
+                    watering_core::Action::PumpOff => logs.push(format!(
+                        "MANUAL PULSE OFF ({}/{}) moisture={:.2} (raw={})",
+                        controller.session_pulses_done(),
+                        pulse_count,
+                        controller.last_moisture(),
+                        soil_cal.last_raw.load(Ordering::Relaxed)
+                    )),
+                    watering_core::Action::None => {}
+                }
+                if controller.state() == watering_core::WateringState::Idle {
+                    manual_sched_started = false;
+                    *pump_mode.lock().unwrap() = PumpMode::Auto;
+                    logs.push("MANUAL SCHEDULE DONE -> Auto");
+                }
+            }
+        } else if mode == PumpMode::DirectOn {
+            manual_sched_started = false;
+            if controller.state() != watering_core::WateringState::Idle {
+                let _ = controller.cancel_session();
+            }
+            if batt_low_lock {
+                manual_start_time = None;
+                pump_shared.lock().unwrap().set_on(false);
+                *pump_mode.lock().unwrap() = PumpMode::Auto;
+                logs.push("DIRECT PUMP OFF (battery low <3.40V)");
+            } else {
                 if manual_start_time.is_none() {
                     manual_start_time = Some(Instant::now());
-                    logs.push(format!("MANUAL PUMP ON ({pump_dur}s max)"));
+                    logs.push(format!(
+                        "DIRECT PUMP ON (no schedule, pwr={pump_power_pct}%, max {DIRECT_PUMP_MAX_SECS}s)"
+                    ));
                 }
-                let dur = controller.config_mut().max_single_water_time;
-                if manual_start_time.unwrap().elapsed() >= dur {
+                if manual_start_time.unwrap().elapsed() >= Duration::from_secs(DIRECT_PUMP_MAX_SECS) {
                     *pump_mode.lock().unwrap() = PumpMode::Auto;
                     pump_shared.lock().unwrap().set_on(false);
                     manual_start_time = None;
-                    logs.push("MANUAL PUMP OFF (timeout)");
+                    logs.push("DIRECT PUMP OFF (120s safety timeout)");
                 } else {
                     pump_shared.lock().unwrap().set_on(true);
                 }
-            } else {
-                if manual_start_time.is_some() {
-                    logs.push("MANUAL PUMP OFF");
-                }
-                manual_start_time = None;
-                pump_shared.lock().unwrap().set_on(false);
             }
+        } else {
+            // PumpMode::ManualOff：立刻停泵并中止任何调度/直开
+            if controller.state() != watering_core::WateringState::Idle {
+                let _ = controller.cancel_session();
+                logs.push("MANUAL SCHEDULE STOPPED");
+            }
+            if manual_start_time.is_some() {
+                logs.push("DIRECT PUMP OFF");
+            }
+            manual_start_time = None;
+            manual_sched_started = false;
+            pump_shared.lock().unwrap().set_on(false);
         }
         let pump_now_fast = pump_shared.lock().unwrap().is_on();
         let pump_edge = pump_was_on != pump_now_fast;
@@ -1916,7 +1984,11 @@ fn main() -> Result<()> {
         };
         if sample_due {
             // 即使处于低电禁泵、欠压熔断锁、非白天浇水窗口或手动模式，也保持实时采样土壤湿度，杜绝读数冻住
-            let live_moisture = if batt_low_lock || brownout_pump_lock || auto_water_deferred || mode != PumpMode::Auto {
+            let live_moisture = if batt_low_lock
+                || brownout_pump_lock
+                || auto_water_deferred
+                || matches!(mode, PumpMode::DirectOn | PumpMode::ManualOff)
+            {
                 soil_shared.lock().unwrap().read_moisture()
             } else {
                 controller.last_moisture()
@@ -2060,10 +2132,11 @@ fn main() -> Result<()> {
                 s.raw_dry = dry;
                 s.raw_wet = wet;
                 s.level = format!("{:?}", controller.last_level());
-                s.state = if manual_now {
-                    "手动".to_string()
-                } else {
-                    format!("{:?}", controller.state())
+                s.state = match mode {
+                    PumpMode::DirectOn => "直开".to_string(),
+                    PumpMode::ManualOff => "手动关".to_string(),
+                    PumpMode::ManualSchedule => format!("{:?}", controller.state()),
+                    PumpMode::Auto => format!("{:?}", controller.state()),
                 };
                 s.pump_on = pump_on_now;
                 s.pump_manual = manual_now;

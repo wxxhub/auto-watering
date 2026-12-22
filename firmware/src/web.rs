@@ -83,7 +83,7 @@ pub fn start(
         .map(|_| ())
     })?;
 
-    // 水泵手动控制：/pump?cmd=on|off|auto
+    // 水泵手动控制：/pump?cmd=on|schedule|direct|off|auto
     let st = state.clone();
     let pm = pump_mode.clone();
     let lg = logs.clone();
@@ -91,17 +91,18 @@ pub fn start(
         let uri = req.uri().to_string();
         let cmd = query_param(&uri, "cmd").unwrap_or("");
         let new_mode = match cmd {
-            "on" => PumpMode::ManualOn,
+            "on" | "schedule" => PumpMode::ManualSchedule,
+            "direct" => PumpMode::DirectOn,
             "off" => PumpMode::ManualOff,
             "auto" => PumpMode::Auto,
             _ => {
                 return req
                     .into_status_response(400)?
-                    .write_all(b"usage: /pump?cmd=on|off|auto")
+                    .write_all(b"usage: /pump?cmd=on|direct|off|auto")
                     .map(|_| ());
             }
         };
-        if new_mode == PumpMode::ManualOn {
+        if matches!(new_mode, PumpMode::ManualSchedule | PumpMode::DirectOn) {
             let snap = st.lock().unwrap();
             if snap.level == "Low" {
                 return req
@@ -556,9 +557,13 @@ pre{{background:#000;color:#9f9;padding:8px;border-radius:8px;font-size:11px;max
     <span><input id="wsh" class="ni" style="width:48px" type="number" min="0" max="23" value="{wsh}" onchange="cfg('water_start_h='+this.value)"> ~ <input id="weh" class="ni" style="width:48px" type="number" min="0" max="24" value="{weh}" onchange="cfg('water_end_h='+this.value)"></span>
   </div>
   <div class="row">
-    <button style="background:#e5484d;color:#fff" onclick="pump('on')">手动开</button>
-    <button style="background:#888;color:#fff" onclick="pump('off')">手动关</button>
+    <button style="background:#0ea5e9;color:#fff" onclick="pump('on')">手动开始(走调度)</button>
+    <button style="background:#e5484d;color:#fff" onclick="pump('off')">停止</button>
     <button onclick="pump('auto')">恢复自动</button>
+  </div>
+  <div class="row">
+    <button style="background:#d97706;color:#fff" onclick="pump('direct')">⚡ 直接开泵(不走调度)</button>
+    <button style="background:#666;color:#fff" onclick="pump('off')">⏹ 直接关泵</button>
   </div>
 </div>
 
