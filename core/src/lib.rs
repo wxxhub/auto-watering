@@ -120,6 +120,111 @@ impl Default for WateringConfig {
 }
 
 // ---------------------------------------------------------------------------
+// 远程可调运行参数（通过网页 /config 修改，主循环消费并落盘 NVS）
+// ---------------------------------------------------------------------------
+
+/// 远程下发的增量配置更新；仅 `Some(_)` 字段生效。
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigUpdate {
+    pub pump_duration_s: Option<u64>,
+    pub pulse_pause_s: Option<u64>,
+    pub pulse_count: Option<u32>,
+    pub daily_limit: Option<u32>,
+    pub pump_power_pct: Option<u8>,
+    pub pump_freq_hz: Option<u16>,
+    pub pump_kick_pct: Option<u8>,
+    pub raw_dry: Option<u16>,
+    pub raw_wet: Option<u16>,
+    pub sleep_enabled: Option<bool>,
+    pub sleep_secs: Option<u64>,
+    pub awake_secs: Option<u64>,
+    pub modem_sleep: Option<bool>,
+    /// 临时保持唤醒（仅本次上电有效，方便远程调试/OTA）
+    pub hold_awake: Option<bool>,
+    /// 立即测试深睡 N 秒（不改默认配置，用来验证 UPS 充放电板是否 32s 断电）
+    pub sleep_now_secs: Option<u64>,
+    /// 远程控制 OLED 亮屏(true) / 息屏(false)
+    pub oled_wake: Option<bool>,
+    /// 远程触发浇花充电动画预览 N 秒（0~100% 演示成长）
+    pub oled_demo_secs: Option<u64>,
+    /// 启用 J10 IO34 硬件 VIN 分压充电检测（需 100k+100k 分压接 VIN）
+    pub vin_gpio: Option<bool>,
+    /// OLED 方向模式：0=正常, 1=水平镜像(默认), 2=倒180°, 3=180°+镜像
+    pub oled_mode: Option<u8>,
+    /// MQTT 上报地址（如 mqtt://192.168.31.251:1883；空字符串表示关闭上报）
+    pub mqtt_url: Option<String>,
+    /// 自动浇水土壤湿度阈值（百分比 10~90）
+    pub moisture_threshold_pct: Option<u8>,
+    /// 允许自动浇水起止小时（北京时间 0~24，左闭右开；起止相等表示全天允许）
+    pub water_start_h: Option<u8>,
+    pub water_end_h: Option<u8>,
+    /// 夜间深睡时长（秒；21:00~07:00 生效，0 表示与白天一致）
+    pub night_sleep_secs: Option<u64>,
+}
+
+#[cfg(feature = "std")]
+impl ConfigUpdate {
+    /// 判断本次配置更新是否为空（所有字段均为 `None`）。
+    ///
+    /// 使用无 `..` 通配符的穷尽解构：未来若给 `ConfigUpdate` 新增字段但漏掉此处，
+    /// 编译器将直接报错，避免出现单字段更新被静默丢弃的问题。
+    pub fn is_empty(&self) -> bool {
+        let Self {
+            pump_duration_s,
+            pulse_pause_s,
+            pulse_count,
+            daily_limit,
+            pump_power_pct,
+            pump_freq_hz,
+            pump_kick_pct,
+            raw_dry,
+            raw_wet,
+            sleep_enabled,
+            sleep_secs,
+            awake_secs,
+            modem_sleep,
+            hold_awake,
+            sleep_now_secs,
+            oled_wake,
+            oled_demo_secs,
+            vin_gpio,
+            oled_mode,
+            mqtt_url,
+            moisture_threshold_pct,
+            water_start_h,
+            water_end_h,
+            night_sleep_secs,
+        } = self;
+
+        pump_duration_s.is_none()
+            && pulse_pause_s.is_none()
+            && pulse_count.is_none()
+            && daily_limit.is_none()
+            && pump_power_pct.is_none()
+            && pump_freq_hz.is_none()
+            && pump_kick_pct.is_none()
+            && raw_dry.is_none()
+            && raw_wet.is_none()
+            && sleep_enabled.is_none()
+            && sleep_secs.is_none()
+            && awake_secs.is_none()
+            && modem_sleep.is_none()
+            && hold_awake.is_none()
+            && sleep_now_secs.is_none()
+            && oled_wake.is_none()
+            && oled_demo_secs.is_none()
+            && vin_gpio.is_none()
+            && oled_mode.is_none()
+            && mqtt_url.is_none()
+            && moisture_threshold_pct.is_none()
+            && water_start_h.is_none()
+            && water_end_h.is_none()
+            && night_sleep_secs.is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 状态机
 // ---------------------------------------------------------------------------
 
@@ -1068,6 +1173,69 @@ mod tests {
         assert!(!c.pump_is_on());
         assert_eq!(c.state(), WateringState::Idle);
         assert_eq!(c.daily_count(), 0);
+    }
+
+    #[test]
+    fn config_update_default_is_empty() {
+        assert!(ConfigUpdate::default().is_empty());
+    }
+
+    #[test]
+    fn config_update_pump_freq_hz_alone_is_not_empty() {
+        let u = ConfigUpdate {
+            pump_freq_hz: Some(12000),
+            ..Default::default()
+        };
+        assert!(!u.is_empty());
+    }
+
+    #[test]
+    fn config_update_pump_kick_pct_alone_is_not_empty() {
+        let u_nonzero = ConfigUpdate {
+            pump_kick_pct: Some(75),
+            ..Default::default()
+        };
+        assert!(!u_nonzero.is_empty());
+
+        let u_zero = ConfigUpdate {
+            pump_kick_pct: Some(0),
+            ..Default::default()
+        };
+        assert!(!u_zero.is_empty());
+    }
+
+    #[test]
+    fn config_update_every_single_field_marks_non_empty() {
+        let cases: Vec<(&str, ConfigUpdate)> = vec![
+            ("pump_duration_s", ConfigUpdate { pump_duration_s: Some(15), ..Default::default() }),
+            ("pulse_pause_s", ConfigUpdate { pulse_pause_s: Some(20), ..Default::default() }),
+            ("pulse_count", ConfigUpdate { pulse_count: Some(10), ..Default::default() }),
+            ("daily_limit", ConfigUpdate { daily_limit: Some(5), ..Default::default() }),
+            ("pump_power_pct", ConfigUpdate { pump_power_pct: Some(65), ..Default::default() }),
+            ("pump_freq_hz", ConfigUpdate { pump_freq_hz: Some(10000), ..Default::default() }),
+            ("pump_kick_pct", ConfigUpdate { pump_kick_pct: Some(70), ..Default::default() }),
+            ("raw_dry", ConfigUpdate { raw_dry: Some(3200), ..Default::default() }),
+            ("raw_wet", ConfigUpdate { raw_wet: Some(1400), ..Default::default() }),
+            ("sleep_enabled", ConfigUpdate { sleep_enabled: Some(true), ..Default::default() }),
+            ("sleep_secs", ConfigUpdate { sleep_secs: Some(1800), ..Default::default() }),
+            ("awake_secs", ConfigUpdate { awake_secs: Some(60), ..Default::default() }),
+            ("modem_sleep", ConfigUpdate { modem_sleep: Some(true), ..Default::default() }),
+            ("hold_awake", ConfigUpdate { hold_awake: Some(true), ..Default::default() }),
+            ("sleep_now_secs", ConfigUpdate { sleep_now_secs: Some(60), ..Default::default() }),
+            ("oled_wake", ConfigUpdate { oled_wake: Some(true), ..Default::default() }),
+            ("oled_demo_secs", ConfigUpdate { oled_demo_secs: Some(20), ..Default::default() }),
+            ("vin_gpio", ConfigUpdate { vin_gpio: Some(true), ..Default::default() }),
+            ("oled_mode", ConfigUpdate { oled_mode: Some(1), ..Default::default() }),
+            ("mqtt_url", ConfigUpdate { mqtt_url: Some("mqtt://127.0.0.1:1883".to_string()), ..Default::default() }),
+            ("moisture_threshold_pct", ConfigUpdate { moisture_threshold_pct: Some(35), ..Default::default() }),
+            ("water_start_h", ConfigUpdate { water_start_h: Some(8), ..Default::default() }),
+            ("water_end_h", ConfigUpdate { water_end_h: Some(18), ..Default::default() }),
+            ("night_sleep_secs", ConfigUpdate { night_sleep_secs: Some(3600), ..Default::default() }),
+        ];
+
+        for (name, update) in cases {
+            assert!(!update.is_empty(), "field `{name}` alone must make ConfigUpdate non-empty");
+        }
     }
 }
 
